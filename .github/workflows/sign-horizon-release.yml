@@ -1,0 +1,69 @@
+name: Sign Horizon .hmod release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing GitHub Release tag containing exactly one .hmod file
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: horizon-release-signing
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: horizon-signing
+    timeout-minutes: 10
+    steps:
+      - name: Install minisign
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq minisign
+
+      - name: Sign, verify and attach the existing Horizon package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag }}
+          SIGNING_KEY_B64: ${{ secrets.MINISIGN_PRIVATE_KEY_B64 }}
+          PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SIGNING_KEY_B64" || -z "$PUBLIC_KEY" ]]; then
+            echo 'Missing MINISIGN_PRIVATE_KEY_B64 secret or MINISIGN_PUBLIC_KEY variable in horizon-signing.' >&2
+            exit 1
+          fi
+          if [[ "$PUBLIC_KEY" != RW* ]]; then
+            echo 'MINISIGN_PUBLIC_KEY must contain the minisign public key line beginning with RW.' >&2
+            exit 1
+          fi
+          if [[ "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" == true ]]; then
+            echo 'Refusing to sign a draft release.' >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/horizon-release"
+          gh release download "$TAG" --pattern '*.hmod' --dir "$RUNNER_TEMP/horizon-release"
+          mapfile -d '' mods < <(find "$RUNNER_TEMP/horizon-release" -maxdepth 1 -type f -name '*.hmod' -print0)
+          if (( ${#mods[@]} != 1 )); then
+            echo 'Expected exactly one .hmod in the GitHub Release.' >&2
+            exit 1
+          fi
+          mod="${mods[0]}"
+          keyfile="$RUNNER_TEMP/horizon-release/minisign.key"
+          trap 'rm -f "$keyfile"' EXIT
+          umask 077
+          printf '%s' "$SIGNING_KEY_B64" | base64 --decode > "$keyfile"
+          minisign -S -s "$keyfile" -m "$mod" -x "$mod.minisig" -t "DraimHorizon $TAG"
+          minisign -V -P "$PUBLIC_KEY" -m "$mod" -x "$mod.minisig"
+          sha256sum "$mod"
+          # No --clobber: never silently replace a published signature.
+          gh release upload "$TAG" "$mod.minisig"
+          echo "Signed $(basename "$mod") and uploaded $(basename "$mod.minisig")"

@@ -1,5 +1,10 @@
 # История версий
 
+## 0.46.1
+
+- Added a manually triggered GitHub Actions Minisign workflow to sign and verify an existing validated Horizon `.hmod` release asset and upload its `.minisig` signature; the signing key remains in an environment secret.
+- Documented secure one-time key setup and Horizon Registry signature submission. Horizon `.hmod` builds remain paused pending upstream recovery.
+
 ## 0.46.0
 
 - Private messages are translated when outgoing translation is on. In `/msg`, `/tell`, `/w` and `/whisper` (followed by a player name), and in `/r` and `/reply`, only the message text goes to the translator; the command and recipient are sent exactly as typed. Long translations are split so that every line, prefix included, fits the 256-character limit, and a failed translation sends the original whisper. A translated `/r` or `/reply` is sent as `/msg` to whoever whispered last when Enter was pressed, so a whisper arriving during translation cannot redirect it. Other commands still go to the game untouched.
