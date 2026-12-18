@@ -19,5 +19,8 @@ pure-Rust codecs as this Sunrise build, with no system libraries.
 This only writes a local schematic draft. It does not create a placement,
 open or write a map, place any blocks, read any other files, send a server
 command, or share an image or schematic. The draft uses the existing
-Litematica format; the current Sunrise preview can only draw smaller drafts
-and will not automatically display this full map-art file.
+Litematica format. In Sunrise Full, manually copy the exported draft to the
+instance's managed `schematics` folder, then use **J → Schematics → Files →
+Save at feet** in a supported server world. Preview the selected placement or
+choose **Tools → Verify selected schematic** to compare its blocks against
+available chunks. Unloaded chunks are reported, not loaded.

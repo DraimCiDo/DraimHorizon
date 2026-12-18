@@ -167,14 +167,22 @@ fn read_shapes(directory: &Path, placement: &Placement) -> Result<Shape, Failure
     prepare_preview(blueprint, placement, layers)
 }
 
-/// Verification deliberately ignores the visual layer preference.
+/// Verification ignores the visual layer preference. Only the exact native draft layout
+/// qualifies for the Full Map Art limit; a prefix or matching cell count is not enough.
 pub(crate) fn read_all(
     directory: &Path,
     placement: &Placement,
     max_blocks: usize,
-) -> Result<Shape, Failure> {
+) -> Result<(Shape, bool), Failure> {
     let (blueprint, _) = read_blueprint(directory, placement)?;
-    prepare(blueprint, placement, (LayerMode::All, 0), max_blocks)
+    let draft = !crate::TEST_PREVIEW
+        && blueprint.blocks.len() > max_blocks
+        && map_art_draft(&placement.file, &blueprint);
+    let limit = if draft { DRAFT_BLOCKS } else { max_blocks };
+    Ok((
+        prepare(blueprint, placement, (LayerMode::All, 0), limit)?,
+        draft,
+    ))
 }
 
 const MAX_LOCAL_FILES: usize = 256;
@@ -818,7 +826,10 @@ mod tests {
         let mut p = placement();
         p.file = "test.LITEMATIC".into();
         assert_eq!(validate_new_litematic(&root, &p), Ok(()));
-        assert_eq!(read_all(&root, &p, MAX_SHAPE).unwrap().cells[0].0, p.origin);
+        assert_eq!(
+            read_all(&root, &p, MAX_SHAPE).unwrap().0.cells[0].0,
+            p.origin
+        );
         p.file = "corrupt.litematic".into();
         assert_eq!(validate_new_litematic(&root, &p), Err(Failure::Invalid));
         p.file = "escape.litematic".into();
@@ -874,14 +885,22 @@ mod tests {
         assert!(map_art_draft(&p.file, &decoded));
         assert!(!map_art_draft("ordinary.litematic", &decoded));
         assert!(!map_art_draft("mapart-../sample.litematic", &decoded));
-        assert!(matches!(
-            read_all(&root, &p, 32_768),
-            Err(Failure::TooLarge)
-        ));
+        let verification = read_all(&root, &p, 32_768);
         if crate::TEST_PREVIEW {
+            assert!(matches!(verification, Err(Failure::TooLarge)));
             assert_eq!(validate_new_litematic(&root, &p), Err(Failure::TooLarge));
         } else {
+            let (all, draft) = verification.unwrap();
+            assert!(draft);
+            assert_eq!(all.cells.len(), DRAFT_BLOCKS);
             assert_eq!(validate_new_litematic(&root, &p), Ok(()));
+            let mut other = p.clone();
+            other.file = "ordinary.litematic".into();
+            fs::copy(folder.join(&p.file), folder.join(&other.file)).unwrap();
+            assert!(matches!(
+                read_all(&root, &other, 32_768),
+                Err(Failure::TooLarge)
+            ));
             let shape = read_shapes(&root, &p).unwrap();
             assert_eq!(shape.cells.len(), DRAFT_BLOCKS);
             assert!(!shape.sections.is_empty());

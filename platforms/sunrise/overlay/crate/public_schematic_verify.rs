@@ -2,7 +2,6 @@
 use crate::{language::Language, public_schematic_ghost as ghost};
 use mod_api::{BlockKey, BlockState, ChunkSnapshot, ClientHost, LevelRef, Text};
 use std::{
-    collections::{BTreeMap, BTreeSet},
     sync::{Mutex, mpsc},
     time::{Duration, Instant},
 };
@@ -11,6 +10,8 @@ type Pos = [i32; 3];
 type Chunk = [i32; 2];
 const MAX_BLOCKS: usize = 32_768;
 const MAX_CHUNKS: usize = 32;
+// An unaligned 128 by 129 footprint (including the guide row) spans at most 9 by 9.
+const MAX_DRAFT_CHUNKS: usize = 81;
 const MAX_PER_TICK: usize = 512;
 const BUDGET: Duration = Duration::from_millis(2);
 const AIR: [&str; 3] = ["minecraft:air", "minecraft:cave_air", "minecraft:void_air"];
@@ -37,7 +38,7 @@ struct Ticket {
 #[derive(Default)]
 struct Verifier {
     serial: u64,
-    worker: Option<(Ticket, mpsc::Receiver<Result<ghost::Shape, ghost::Failure>>)>,
+    worker: Option<(Ticket, mpsc::Receiver<Result<ghost::Shape, Refusal>>)>,
     scan: Option<Scan>,
 }
 static VERIFIER: Mutex<Option<Verifier>> = Mutex::new(None);
@@ -102,7 +103,16 @@ pub(crate) fn command(host: &mut dyn ClientHost) -> Option<i32> {
     let worker = std::thread::Builder::new()
         .name("sunrise-schematic-verify".into())
         .spawn(move || {
-            let _ = tx.send(ghost::read_all(&directory, &placement, MAX_BLOCKS));
+            let result = ghost::read_all(&directory, &placement, MAX_BLOCKS)
+                .map_err(Refusal::Read)
+                .and_then(|(mut shape, draft)| {
+                    group_cells(
+                        &mut shape.cells,
+                        if draft { MAX_DRAFT_CHUNKS } else { MAX_CHUNKS },
+                    )?;
+                    Ok(shape)
+                });
+            let _ = tx.send(result);
         });
     if worker.is_err() {
         tell(
@@ -205,15 +215,50 @@ impl Totals {
 fn chunk(at: Pos) -> Chunk {
     [at[0].div_euclid(16), at[2].div_euclid(16)]
 }
-fn required_chunks(cells: &[ghost::Cell]) -> Option<BTreeSet<Chunk>> {
-    let mut chunks = BTreeSet::new();
-    for &(at, _) in cells {
-        chunks.insert(chunk(at));
-        if chunks.len() > MAX_CHUNKS {
-            return None;
-        }
+// Runs on the file worker, never the game tick. Grouping makes both loaded and
+// unavailable chunks single-pass; a 33k-cell draft does not retain 81 snapshots.
+fn group_cells(cells: &mut [ghost::Cell], max: usize) -> Result<(), Refusal> {
+    if cells.is_empty() {
+        return Err(Refusal::Empty);
     }
-    Some(chunks)
+    cells.sort_unstable_by_key(|(p, _)| chunk(*p));
+    if cells
+        .chunk_by(|(a, _), (b, _)| chunk(*a) == chunk(*b))
+        .count()
+        > max
+    {
+        return Err(Refusal::TooManyChunks);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ChunkCursor<S> {
+    at: Option<Chunk>,
+    snapshot: Option<S>,
+}
+
+impl<S> ChunkCursor<S> {
+    // At most one new lookup per tick, including misses. A partially processed
+    // chunk reuses its original snapshot across ticks; a missing chunk stays missing.
+    fn enter(
+        &mut self,
+        at: Chunk,
+        budget: &mut bool,
+        load: impl FnOnce(Chunk) -> Option<S>,
+    ) -> bool {
+        if self.at == Some(at) {
+            return true;
+        }
+        if !*budget {
+            return false;
+        }
+        *budget = false;
+        self.snapshot = None;
+        self.at = Some(at);
+        self.snapshot = load(at);
+        true
+    }
 }
 fn observe_block(
     p: Pos,
@@ -238,51 +283,51 @@ fn observe_block(
 struct Scan {
     ticket: Ticket,
     shape: ghost::Shape,
-    snapshots: BTreeMap<Chunk, ChunkSnapshot>,
+    cursor: ChunkCursor<ChunkSnapshot>,
     air: [Option<BlockKey>; 3],
     // Outer None: not resolved yet. Inner None: unknown or unsupported by this SDK.
     resolved: Vec<Option<Option<BlockState>>>,
     at: usize,
     totals: Totals,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Refusal {
     Empty,
     TooManyChunks,
+    Read(ghost::Failure),
 }
 impl Scan {
-    fn start(host: &dyn ClientHost, ticket: Ticket, shape: ghost::Shape) -> Result<Self, Refusal> {
-        if shape.cells.is_empty() {
-            return Err(Refusal::Empty);
-        }
-        let chunks = required_chunks(&shape.cells).ok_or(Refusal::TooManyChunks)?;
-        let snapshots = chunks
-            .into_iter()
-            .filter_map(|at| {
-                let snapshot = host.chunk(ticket.owner.level, at)?.snapshot(host)?;
-                (snapshot.pos() == at).then_some((at, snapshot))
-            })
-            .collect();
+    fn start(host: &dyn ClientHost, ticket: Ticket, shape: ghost::Shape) -> Self {
         let air = AIR.map(|name| host.block_key(name));
         let resolved = vec![None; shape.palette.len()];
-        Ok(Self {
+        Self {
             ticket,
             shape,
-            snapshots,
+            cursor: ChunkCursor {
+                at: None,
+                snapshot: None,
+            },
             air,
             resolved,
             at: 0,
             totals: Totals::default(),
-        })
+        }
     }
 
     fn step(&mut self, host: &dyn ClientHost) -> bool {
         let now = Instant::now();
+        let mut lookup = true;
         for n in 0..MAX_PER_TICK {
             let Some(&(p, id)) = self.shape.cells.get(self.at) else {
                 return true;
             };
-            let live = observe_block(p, self.snapshots.get(&chunk(p)), &self.air);
+            if !self.cursor.enter(chunk(p), &mut lookup, |at| {
+                let snapshot = host.chunk(self.ticket.owner.level, at)?.snapshot(host)?;
+                (snapshot.pos() == at).then_some(snapshot)
+            }) {
+                break;
+            }
+            let live = observe_block(p, self.cursor.snapshot.as_ref(), &self.air);
             let result = if live == Observed::Unloaded {
                 ResultKind::Unloaded
             } else if self.air[0].is_none() {
@@ -314,7 +359,7 @@ pub(crate) fn tick(host: &mut dyn ClientHost) {
             .and_then(|(ticket, rx)| match rx.try_recv() {
                 Ok(result) => Some((ticket.clone(), result)),
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    Some((ticket.clone(), Err(ghost::Failure::Worker)))
+                    Some((ticket.clone(), Err(Refusal::Read(ghost::Failure::Worker))))
                 }
                 Err(mpsc::TryRecvError::Empty) => None,
             });
@@ -331,9 +376,8 @@ pub(crate) fn tick(host: &mut dyn ClientHost) {
     let l = crate::public_chat::settings(host).language;
     if let Some((ticket, result)) = ready {
         match result {
-            Ok(shape) => match Scan::start(host, ticket, shape) {
-                Ok(new) => scan = Some(new),
-                Err(Refusal::Empty) => tell(
+            Ok(shape) => scan = Some(Scan::start(host, ticket, shape)),
+            Err(Refusal::Empty) => tell(
                     host,
                     l.text(
                         "В схеме нет ожидаемых блоков.",
@@ -343,12 +387,11 @@ pub(crate) fn tick(host: &mut dyn ClientHost) {
                 Err(Refusal::TooManyChunks) => tell(
                     host,
                     l.text(
-                        "Схема занимает больше 32 чанков. Сверка не запущена.",
-                        "The schematic touches more than 32 chunks. No comparison was run.",
+                        "Схема превышает лимит чанков для этого типа файла. Сверка не запущена.",
+                        "The schematic exceeds the chunk limit for this file type. No comparison was run.",
                     ),
                 ),
-            },
-            Err(ghost::Failure::TooLarge) => tell(
+            Err(Refusal::Read(ghost::Failure::TooLarge)) => tell(
                 host,
                 l.text(
                     "Файл слишком велик для сверки (максимум 32 768 блоков).",
@@ -447,15 +490,44 @@ mod tests {
     }
 
     #[test]
-    fn distinct_loaded_chunk_candidates_are_bounded_and_floor_negative_positions() {
-        let cells = [([-17, 64, -1], 0), ([-16, 64, 0], 0), ([-15, 65, 0], 1)];
-        assert_eq!(
-            required_chunks(&cells),
-            Some(BTreeSet::from([[-2, -1], [-1, 0]]))
-        );
-        let far = (0..=MAX_CHUNKS)
-            .map(|x| ([(x * 16) as i32, 64, 0], 0))
+    fn chunk_grouping_keeps_cells_and_bounds_ordinary_and_draft_work() {
+        let mut cells = [([-15, 65, 0], 1), ([-17, 64, -1], 0), ([-16, 64, 0], 0)];
+        assert_eq!(group_cells(&mut cells, 2), Ok(()));
+        assert_eq!(chunk(cells[0].0), [-2, -1]);
+        assert_eq!(chunk(cells[1].0), [-1, 0]);
+        assert_eq!(chunk(cells[2].0), [-1, 0]);
+        assert_eq!(group_cells(&mut [], 32), Err(Refusal::Empty));
+        let mut draft = (-14..114)
+            .flat_map(|x| (4..133).flat_map(move |z| (0..2).map(move |y| ([x, y, z], y as usize))))
             .collect::<Vec<_>>();
-        assert_eq!(required_chunks(&far), None);
+        assert_eq!(draft.len(), 33_024);
+        assert_eq!(
+            group_cells(&mut draft, MAX_CHUNKS),
+            Err(Refusal::TooManyChunks)
+        );
+        assert_eq!(group_cells(&mut draft, 80), Err(Refusal::TooManyChunks));
+        assert_eq!(group_cells(&mut draft, MAX_DRAFT_CHUNKS), Ok(()));
+        draft.push(([2000, 0, 2000], 0));
+        assert_eq!(
+            group_cells(&mut draft, MAX_DRAFT_CHUNKS),
+            Err(Refusal::TooManyChunks)
+        );
+    }
+
+    #[test]
+    fn cursor_captures_once_per_chunk_including_misses_and_never_advances_on_deferral() {
+        let mut cursor = ChunkCursor::<u8>::default();
+        let mut lookup = true;
+        assert!(cursor.enter([0, 0], &mut lookup, |_| None));
+        assert!(cursor.enter([0, 0], &mut lookup, |_| panic!("re-read a missing chunk")));
+        assert!(!cursor.enter([1, 0], &mut lookup, |_| panic!("exceeded tick budget")));
+        assert_eq!(cursor.at, Some([0, 0]));
+        lookup = true;
+        assert!(cursor.enter([1, 0], &mut lookup, |_| Some(42)));
+        assert_eq!(cursor.snapshot, Some(42));
+        lookup = true;
+        assert!(cursor.enter([1, 0], &mut lookup, |_| panic!("re-read a loaded chunk")));
+        assert!(cursor.enter([2, 0], &mut lookup, |_| None));
+        assert_eq!(cursor.snapshot, None);
     }
 }

@@ -24,7 +24,11 @@ against block states from resident chunk snapshots. It does not load chunks.
 
 A comparison with any unloaded or unreadable cells is incomplete, even if
 everything else matched. These are one-time snapshot results, not a continuous
-watch. The command checks up to 32,768 expected non-air blocks in 32 distinct
-chunks on worlds supported by the saved placement selector. It does not check
-extra blocks in schematic air, block entity data or entities, and does not
-change blocks, send commands to the server, or share results.
+watch: each resident chunk is sampled once as the scan reaches it, at most
+one new chunk per tick. Ordinary schematics are limited to 32,768 expected
+non-air blocks in 32 distinct chunks. Sunrise Full also verifies a recognized
+128 × 128 carpet Map Art draft (33,024 blocks including its floor and north
+guide, up to 81 chunks after placement). A filename alone does not qualify.
+The command does not check extra blocks in schematic air, block entity data
+or entities, and does not change blocks, send commands to the server, or share
+results.

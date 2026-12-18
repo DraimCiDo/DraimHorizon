@@ -1,3 +1,3 @@
-# DraimHorizon 1.9.11
+# DraimHorizon 1.9.12
 
-- On Sunrise Full, J → Trading shows distinct sale receipts observed on the official Horizon SMP during the current session. It does not import history, send commands, or buy or sell anything.
+- Fix Sunrise Full verification of exported 128 × 128 Map Art placements, including their floor and guide row. The scanner reads only resident chunks, at most one new chunk per tick; ordinary schematic limits stay unchanged.
