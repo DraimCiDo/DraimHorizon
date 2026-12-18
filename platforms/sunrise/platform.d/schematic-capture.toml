@@ -1,0 +1,9 @@
+crate_move = ["litematica/selection.rs", "litematica/writer.rs"]
+
+[module_override.litematica-selection]
+drop = true
+reason = "the public capture reuses the Litematica selection model from the mod crate"
+
+[module_override.litematica-writer]
+drop = true
+reason = "the public capture reuses the Litematica file writer from the mod crate"

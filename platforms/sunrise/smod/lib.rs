@@ -19,6 +19,7 @@ struct Mod {
 impl Mod {
     fn connection_boundary(&self) {
         public_schematic_keys::reset();
+        public_schematic_capture::reset();
         public_claims::leave();
         native_session::clear();
         self.session.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -68,6 +69,7 @@ impl Hooks for Mod {
         public_player_helpers::tick(host);
         public_schematic_keys::tick(host);
         public_schematic_ghost::tick(&*host);
+        public_schematic_capture::tick(host);
         public_chat::tick(&*host);
         if !TEST_PREVIEW { public_claims_memory::tick(host); }
         public_outgoing::tick(host);
@@ -129,6 +131,7 @@ impl Hooks for Mod {
         public_ore::submit(host, event.draw);
         public_schematic_anchor::submit(host, event.view, event.draw);
         public_schematic_ghost::submit(host, event.view, event.draw);
+        public_schematic_capture::submit(host, event.view, event.draw);
     }
 
     fn client_packet(&self, host: &mut dyn ClientHost, event: &mut mod_api::ClientPacketEvent<'_>) {
@@ -235,6 +238,11 @@ impl Hooks for Mod {
         if public_teleport::pressed(&*host, event.screen, event.button) {
             return mod_api::Flow::Cancel;
         }
+        if public_commerce_preview::review_pressed(
+            event.screen, event.button, event.modifiers, event.double_click,
+        ) {
+            return mod_api::Flow::Cancel;
+        }
         if public_chat_view::pressed(&*host, event.screen, event.button) {
             mod_api::Flow::Cancel
         } else {
@@ -247,7 +255,8 @@ impl Hooks for Mod {
         host: &mut dyn ClientHost,
         event: &mut mod_api::ScreenMouseButtonReleasedPreEvent<'_>,
     ) -> mod_api::Flow {
-        if public_map::released(&*host, event.screen, event.button)
+        if public_commerce_preview::review_released(host, event.screen, event.button, event.modifiers)
+            || public_map::released(&*host, event.screen, event.button)
             || public_inventory_search::released(&*host, event.screen, event.button)
             || public_inventory_sort::released(event.button) {
             mod_api::Flow::Cancel
@@ -411,6 +420,7 @@ impl Hooks for Mod {
     }
     fn client_resources_reloaded(&self, _: &dyn mod_api::ClientReloadHost, _: &mut mod_api::ClientResourcesReloadedEvent) {
         public_schematic_ghost::reload_models();
+        public_schematic_capture::reload();
     }
 
     fn client_stopping(&self, _: &mut dyn ClientHost, _: &mut mod_api::ClientStoppingEvent) {
@@ -422,6 +432,7 @@ impl Hooks for Mod {
     fn client_level_unload(&self, host: &mut dyn ClientHost, _: &mut ClientLevelUnloadEvent<'_>) {
         public_click::suspend(host);
         public_schematic_keys::reset();
+        public_schematic_capture::reset();
         public_player_helpers::cancel(host);
         seed_world::reset();
         public_click::reset();

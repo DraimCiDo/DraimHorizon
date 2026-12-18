@@ -9,7 +9,8 @@
 //! it does not generate seed terrain, add a mob/death layer or change the map format.
 use crate::{
     claim_map as model, client_state, language::Language, map_history as history, map_worker,
-    public_chat, public_chat_view, public_minimap_scan::Layer, public_waypoint_editor,
+    public_chat, public_chat_view, public_claim_borders, public_claim_observations,
+    public_minimap_scan::Layer, public_waypoint_editor,
     ui_canvas::Ui, ui_style as style, waypoints::Waypoint,
 };
 use mod_api::{ClientHost, DrawContext, Identifier, ScreenView};
@@ -689,6 +690,7 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
                 upload_failed,
                 last_death: death.as_ref().and_then(|death| last_death_point(death, &v.dimension)),
                 label_death: v.prefs.labels,
+                claim_prefs: v.prefs,
             }
         })
     });
@@ -700,6 +702,7 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
     } else {
         Vec::new()
     };
+    let observed_claims = observed_claim_overlay(host, &snapshot);
     let editor_owner = (!pins.is_empty() && size[0] >= 240.0 && size[1] >= 200.0)
         .then(|| public_waypoint_editor::owner(host))
         .flatten()
@@ -707,7 +710,7 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
     let mut painted = false;
     public_chat_view::draw_on_screen(host, draw, |_, ui| {
         let edit_hint = editor_owner.is_some() && unique_pin(&pins, rect, screen.mouse).is_some();
-        paint(ui, size, &snapshot, (&pins, edit_hint), language, screen.mouse);
+        paint(ui, size, &snapshot, (&pins, edit_hint), &observed_claims, language, screen.mouse);
         painted = true;
     });
     if painted && let Some(owner) = editor_owner
@@ -745,6 +748,36 @@ struct Snapshot {
     upload_failed: bool,
     last_death: Option<[f64; 2]>,
     label_death: bool,
+    claim_prefs: model::Preferences,
+}
+
+fn observed_claim_overlay(host: &dyn ClientHost, snapshot: &Snapshot) -> Vec<model::OverlayRect> {
+    if !snapshot.shown || !snapshot.claim_prefs.friends || snapshot.dimension != snapshot.live_dimension {
+        return Vec::new();
+    }
+    let Some(scope) = public_claim_observations::session(host) else {
+        return Vec::new();
+    };
+    let confirmed = public_claim_borders::known_claim_chunks(&snapshot.dimension);
+    let half_height = 64.0 * snapshot.bpp;
+    let cells = public_claim_observations::for_render(
+        &scope,
+        &snapshot.dimension,
+        snapshot.center,
+        [half_height * snapshot.aspect, half_height],
+        &confirmed,
+    );
+    let prefs = model::Preferences { grid: false, ..snapshot.claim_prefs };
+    model::overlay_rects(
+        model::View {
+            center: snapshot.center,
+            blocks_per_pixel: snapshot.bpp as f32,
+        },
+        &snapshot.dimension,
+        &model::Snapshot { cells, ..model::Snapshot::default() },
+        prefs,
+        snapshot.pin_view.rect,
+    )
 }
 
 fn last_death_point(death: &mod_api::GlobalPos, dimension: &str) -> Option<[f64; 2]> {
@@ -881,6 +914,7 @@ fn paint(
     size: [f32; 2],
     snapshot: &Snapshot,
     markers: (&[MapPin], bool),
+    observed_claims: &[model::OverlayRect],
     language: Language,
     mouse: [f32; 2],
 ) {
@@ -929,6 +963,9 @@ fn paint(
             [VIEW_SIZE as i32, VIEW_SIZE as i32],
             0xffffffff,
         );
+        for claim in observed_claims {
+            ui.fill(claim.rect, claim.color);
+        }
         paint_last_death(ui, rect, snapshot, language);
         pins(ui, rect, visible_pins, mouse);
         if snapshot.dimension == snapshot.live_dimension

@@ -1,18 +1,13 @@
-## DraimHorizon 1.8.0
+## DraimHorizon 1.9.0
 
-- On Sunrise, render translucent models from a selected saved schematic in nearby visible loaded sections, only where the destination block is air.
-- Add a read-only Sunrise tooltip preview for supported SMP market and auction inventories opened by manually typing `/market`, `/shop`, or `/ah`. The current Test Preview build still leaves commerce off.
+- On Sunrise, add a guarded Review listing button for verified buy-now auction lots. It opens only the server's review screen, never a purchase.
+- On Sunrise, add local schematic selection and block-state-only `.litematic` export with `/horizonselection`.
+- On Sunrise, show verified, session-local `/claim info` observations on the explored map and opt-in 3D borders, without overriding known claims.
 
-**Schematic preview beta.** On a multiplayer world, use `/horizonschematic <number>` to select an
-existing visible placement and `/horizonschematic status` for model counts or file errors. It uses
-the existing schematic file, placement, and layer preferences. The preview handles up to 4096
-non-air source blocks and shows at most 256 models per view within 48 blocks. It skips occupied
-positions and unknown models. There is no new schematic-import screen, verification, capture,
-sharing, or automatic building.
+**Auction review.** In the full Sunrise profile, open `/ah` yourself and hover a supported buy-now listing. Use **Review listing** to open the server's review page. A changed listing or menu cancels the action; compact layouts keep the passive preview instead. The mod does not buy, bid, sell, scan other pages, or change server confirmations. Market previews stay read-only; commerce stays off in Test Preview.
 
-**Market preview beta.** Available on the supported SMP in the full Sunrise profile with the
-existing economy and overlay options enabled. It only reads the recognized inventory opened by
-your own command and exact supported tooltip fields. It does not send commands, search listings,
-buy, sell, bid, or interfere with inventory clicks.
+**Local schematic capture.** Use `/horizonselection corner1` and `corner2` to mark a region, then `/horizonselection save <name>` to save a `.litematic` in the mod's `schematics` folder. Each save is limited to 32,768 cells and 16 loaded chunks. It never replaces existing files and excludes entities and block-entity data. It does not share, place, verify, or build the schematic.
+
+**Observed claims.** Replies to a manually typed `/claim info` can add a temporary observation to the map and, with 3D borders enabled, the world view. Observations are limited to the supported server, current account and dimension. They do not overwrite known claims or persist across sessions. This does not restore action-bar claim observation.
 
 Sunrise publication remains paused; no release upload or Discover functionality is enabled.

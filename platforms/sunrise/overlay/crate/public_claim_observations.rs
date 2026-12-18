@@ -1,7 +1,7 @@
 use crate::{claim_map, claim_observations as model, public_session, runtime};
 use mod_api::ClientHost;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -9,6 +9,7 @@ use std::{
 const WINDOW: Duration = Duration::from_secs(10);
 const PENDING_LIMIT: usize = 8;
 const MAX_COORDINATE: f64 = 30_000_000.0;
+const MAX_DRAWN_CLAIMS: usize = 192;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Session {
@@ -113,19 +114,68 @@ impl State {
                 (record.claim.x / 16).abs_diff(center.0) <= radius as u32
                     && (record.claim.z / 16).abs_diff(center.1) <= radius as u32
             })
-            .filter_map(|record| {
-                Some(claim_map::Cell {
-                    dimension: record.claim.dimension.clone(),
-                    x: record.claim.x,
-                    z: record.claim.z,
-                    owner: record.owner.clone()?,
-                    reporter: Some(record.reporter.clone()),
-                    own: false,
-                    foreign: true,
-                })
-            })
+            .filter_map(cell)
             .collect()
     }
+
+    fn for_render(
+        &self,
+        current: &Session,
+        dimension: &str,
+        center: [f64; 2],
+        half_span: [f64; 2],
+        confirmed: &BTreeSet<(i32, i32)>,
+    ) -> Vec<claim_map::Cell> {
+        if self.session.as_ref() != Some(current)
+            || current.dimension != dimension
+            || !center.iter().all(|v| v.is_finite())
+            || !half_span.iter().all(|v| v.is_finite() && *v > 0.0)
+        {
+            return Vec::new();
+        }
+        let [cx, cz] = center;
+        let [hx, hz] = half_span;
+        let mut candidates: Vec<_> = self
+            .book
+            .records
+            .values()
+            .filter(|record| {
+                let at = (record.claim.x, record.claim.z);
+                let (x, z) = (f64::from(at.0), f64::from(at.1));
+                record.owner.is_some()
+                    && record.claim.dimension == dimension
+                    && x < cx + hx
+                    && x + 16.0 > cx - hx
+                    && z < cz + hz
+                    && z + 16.0 > cz - hz
+                    && !confirmed.contains(&at)
+            })
+            .collect();
+        if candidates.len() > MAX_DRAWN_CLAIMS {
+            let distance = |record: &model::Record| {
+                (f64::from(record.claim.x) + 8.0 - cx).hypot(f64::from(record.claim.z) + 8.0 - cz)
+            };
+            candidates.select_nth_unstable_by(MAX_DRAWN_CLAIMS, |left, right| {
+                distance(left)
+                    .total_cmp(&distance(right))
+                    .then(left.claim.cmp(&right.claim))
+            });
+            candidates.truncate(MAX_DRAWN_CLAIMS);
+        }
+        candidates.into_iter().filter_map(cell).collect()
+    }
+}
+
+fn cell(record: &model::Record) -> Option<claim_map::Cell> {
+    Some(claim_map::Cell {
+        dimension: record.claim.dimension.clone(),
+        x: record.claim.x,
+        z: record.claim.z,
+        owner: record.owner.clone()?,
+        reporter: Some(record.reporter.clone()),
+        own: false,
+        foreign: true,
+    })
 }
 
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -193,6 +243,16 @@ pub(crate) fn nearby(
     })
 }
 
+pub(crate) fn for_render(
+    current: &Session,
+    dimension: &str,
+    center: [f64; 2],
+    half_span: [f64; 2],
+    confirmed: &BTreeSet<(i32, i32)>,
+) -> Vec<claim_map::Cell> {
+    state(|s| s.for_render(current, dimension, center, half_span, confirmed))
+}
+
 pub(crate) fn reset() {
     state(|s| *s = State::default());
 }
@@ -257,6 +317,60 @@ mod tests {
             start,
         ));
         assert!(state.nearby(&current, (-2, 3), 1).is_empty());
+    }
+
+    #[test]
+    fn render_only_draws_current_unconfirmed_owned_chunks_near_the_view() {
+        let start = Instant::now();
+        let current = scope();
+        let mut state = State::default();
+        for i in 0..MAX_DRAWN_CLAIMS + 10 {
+            let x = i as i32 * 16;
+            state.request(current.clone(), x, -16, start);
+            assert!(state.accept(
+                &current,
+                (x, -16, Some("Alex".into())),
+                "Player".into(),
+                start
+            ));
+        }
+        state.request(current.clone(), 32, -16, start);
+        assert!(state.accept(&current, (32, -16, None), "Player".into(), start));
+        let confirmed = BTreeSet::from([(0, -16), (16, -16)]);
+        let visible = |dim, center, half| state.for_render(&current, dim, center, half, &confirmed);
+        let all = visible("minecraft:overworld", [0.0, -8.0], [5000.0, 100.0]);
+        assert_eq!(all.len(), MAX_DRAWN_CLAIMS);
+        assert!(all.iter().any(|cell| cell.x == 48));
+        assert!(
+            all.iter()
+                .all(|cell| cell.x > 32 && cell.foreign && cell.owner == "Alex")
+        );
+        assert!(
+            !all.iter()
+                .any(|cell| cell.x == (MAX_DRAWN_CLAIMS + 9) as i32 * 16)
+        );
+        let clipped = visible("minecraft:overworld", [63.0, -8.0], [2.0, 3.0]);
+        assert_eq!(
+            clipped.iter().map(|cell| cell.x).collect::<Vec<_>>(),
+            [48, 64]
+        );
+        assert!(visible("minecraft:the_nether", [0.0, -8.0], [5000.0, 100.0]).is_empty());
+        assert!(visible("minecraft:overworld", [f64::NAN, -8.0], [5000.0, 100.0]).is_empty());
+        let stale = Session {
+            epoch: current.epoch + 1,
+            ..current.clone()
+        };
+        assert!(
+            state
+                .for_render(
+                    &stale,
+                    &stale.dimension,
+                    [0.0, 0.0],
+                    [5000.0, 100.0],
+                    &confirmed
+                )
+                .is_empty()
+        );
     }
 
     #[test]

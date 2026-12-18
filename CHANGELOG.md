@@ -1,5 +1,11 @@
 # История версий
 
+## 1.9.0
+
+- On Sunrise, add a guarded Review listing button for verified buy-now auction lots. It opens only the server's review screen, never a purchase.
+- On Sunrise, add local schematic selection and block-state-only `.litematic` export with `/horizonselection`.
+- On Sunrise, show verified, session-local `/claim info` observations on the explored map and opt-in 3D borders, without overriding known claims.
+
 ## 1.8.0
 
 - On Sunrise, render translucent models from a selected saved schematic in nearby visible loaded sections, only where the destination block is air.
