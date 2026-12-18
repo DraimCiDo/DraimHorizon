@@ -633,6 +633,7 @@ pub fn received(host: &dyn ClientHost, event: &ClientChatReceivedEvent<'_>) -> b
     load_settings(host);
     follow_scope(host);
     let line = host.text_string(event.message);
+    crate::public_economy::observe_receipt(host, event, &line);
     crate::public_claim_observations::received(host, system, overlay, &line);
     crate::public_claims::observe(system, &line);
     if system {

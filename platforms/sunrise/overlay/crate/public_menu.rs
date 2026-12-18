@@ -22,10 +22,10 @@ struct Stamp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tab { Friends, Requests, Find, Network, Chat, Helpers, Waypoints, MapClaims, Settings, Experiments, Teams, Schematics }
+enum Tab { Friends, Requests, Find, Network, Chat, Helpers, Waypoints, MapClaims, Settings, Experiments, Teams, Schematics, Trading }
 
 impl Tab {
-    const ALL: [Self; 11] = [Self::Friends, Self::Requests, Self::Find, Self::Network, Self::Chat, Self::Helpers, Self::Waypoints, Self::MapClaims, Self::Experiments, Self::Teams, Self::Schematics];
+    const ALL: [Self; 12] = [Self::Friends, Self::Requests, Self::Find, Self::Network, Self::Chat, Self::Helpers, Self::Waypoints, Self::MapClaims, Self::Experiments, Self::Teams, Self::Schematics, Self::Trading];
     fn label(self, l: Language) -> &'static str {
         match self {
             Self::Friends => l.text("Друзья", "Friends"),
@@ -40,6 +40,7 @@ impl Tab {
             Self::Experiments => l.text("Эксперименты", "Experiments"),
             Self::Teams => l.text("Команды SMP", "SMP Teams"),
             Self::Schematics => l.text("Схемы", "Schematics"),
+            Self::Trading => l.text("Торги", "Trading"),
         }
     }
 }
@@ -118,6 +119,7 @@ struct Snapshot {
     ore_status: String,
     map: Option<MapSnapshot>,
     schematics: Option<plans::Snapshot>,
+    receipts: Option<Vec<String>>,
 }
 
 struct Menu {
@@ -258,6 +260,7 @@ fn snapshot(host: &dyn ClientHost, tab: Tab) -> Snapshot {
     let ore = crate::public_ore::settings();
     let ore_status = crate::public_ore::status(language);
     let schematics = (tab == Tab::Schematics).then(|| plans::snapshot(host)).flatten();
+    let receipts = (tab == Tab::Trading).then(|| crate::public_economy::recent_receipts(host)).flatten();
     let map = if tab == Tab::MapClaims {
         map_owner(host).map(|owner| {
             let prefs = crate::public_minimap::preferences(host);
@@ -329,7 +332,7 @@ fn snapshot(host: &dyn ClientHost, tab: Tab) -> Snapshot {
             own_code: if current { c.own_code.clone() } else { String::new() },
             connected: current && c.connected, auto: c.auto_relay, storage: current && c.party.is_some() && c.pins.is_some(),
             waypoints: current.then(|| c.waypoints.as_ref().map(|store| store.all(&c.scope).into_iter().cloned().collect())).flatten(),
-            settings, complete_roster, helpers, click, waypoint_epoch, ore, ore_status, map, schematics }
+            settings, complete_roster, helpers, click, waypoint_epoch, ore, ore_status, map, schematics, receipts }
     })
 }
 
@@ -385,12 +388,13 @@ fn paint(m: &mut Menu, s: &Snapshot, ui: &mut Ui<'_>, mouse: [f32; 2]) {
     let gear = [x + w - 88.0, 12.0, 20.0, 16.0];
     button(ui, &mut m.hits, gear, "", m.tab == Tab::Settings, mouse, Some(Action::Tab(Tab::Settings)));
     ui.icon(style::Icon::Settings, [gear[0] + 4.0, 14.0, 12.0, 12.0], accent);
+    let tab_count = Tab::ALL.len() - usize::from(crate::TEST_PREVIEW);
     let (left, inner, mut top) = if w >= 424.0 && height >= 252.0 {
         ui.rounded([x + 6.0, 34.0, 128.0, height - 48.0], 5.0, 0xff000000 | style::SURFACE);
         use style::Icon;
-        let icons = [Icon::People, Icon::Clock, Icon::Search, Icon::Signal, Icon::Chat, Icon::Shield, Icon::Pin, Icon::Map, Icon::Gauge, Icon::People, Icon::FileBox];
-        let step = ((height - 55.0) / Tab::ALL.len() as f32).min(24.0);
-        for (i, (tab, icon)) in Tab::ALL.into_iter().zip(icons).enumerate() {
+        let icons = [Icon::People, Icon::Clock, Icon::Search, Icon::Signal, Icon::Chat, Icon::Shield, Icon::Pin, Icon::Map, Icon::Gauge, Icon::People, Icon::FileBox, Icon::Coins];
+        let step = ((height - 55.0) / tab_count as f32).min(24.0);
+        for (i, (tab, icon)) in Tab::ALL.into_iter().take(tab_count).zip(icons).enumerate() {
             let y = 40.0 + i as f32 * step;
             let rect = [x + 10.0, y, 120.0, step - 2.0];
             if m.tab == tab || style::contains(rect, mouse) {
@@ -404,9 +408,9 @@ fn paint(m: &mut Menu, s: &Snapshot, ui: &mut Ui<'_>, mouse: [f32; 2]) {
         ui.text(m.tab.label(l), [x + 146.0, 42.0], accent, 1.0);
         (x + 146.0, w - 160.0, 64.0)
     } else {
-        let columns = Tab::ALL.len().div_ceil(2);
+        let columns = tab_count.div_ceil(2);
         let tab_width = (w - 16.0) / columns as f32;
-        for (i, tab) in Tab::ALL.into_iter().enumerate() {
+        for (i, tab) in Tab::ALL.into_iter().take(tab_count).enumerate() {
             let name = if tab == Tab::Schematics { l.text("Схемы", "Plans") } else { tab.label(l) };
             let label = ui.clip(name, tab_width - 4.0);
             button(ui, &mut m.hits, [x + 8.0 + (i % columns) as f32 * tab_width, 32.0 + (i / columns) as f32 * 22.0, tab_width - 2.0, 18.0], &label, m.tab == tab, mouse, Some(Action::Tab(tab)));
@@ -525,6 +529,8 @@ fn paint(m: &mut Menu, s: &Snapshot, ui: &mut Ui<'_>, mouse: [f32; 2]) {
         button(ui, &mut m.hits, [left, top + 48.0, inner, 20.0], &format!("{}: {}", l.text("Автоподключение", "Auto-connect"), on_off(l, s.auto)), s.auto, mouse, Some(Action::Auto(!s.auto)));
     } else if m.tab == Tab::Schematics {
         paint_schematics(m, s.schematics.as_ref(), ui, mouse, l, [left, top, inner, footer]);
+    } else if m.tab == Tab::Trading {
+        paint_receipts(m, s.receipts.as_deref(), ui, mouse, l, [left, top, inner, footer]);
     } else if m.tab == Tab::MapClaims {
         map_panel(m, s.map.as_ref(), ui, [left, top, inner, footer], l, mouse);
     } else if m.tab == Tab::Experiments {
@@ -596,6 +602,81 @@ fn paint(m: &mut Menu, s: &Snapshot, ui: &mut Ui<'_>, mouse: [f32; 2]) {
     }
     if !m.feedback.is_empty() {
         ui.tooltip(&m.feedback, [left, height - 54.0]);
+    }
+}
+
+fn paint_receipts(
+    m: &mut Menu,
+    receipts: Option<&[String]>,
+    ui: &mut Ui<'_>,
+    mouse: [f32; 2],
+    l: Language,
+    rect: [f32; 4],
+) {
+    let [left, top, inner, footer] = rect;
+    let hint = l.text("Чеки за этот сеанс, без повторов.", "Receipts this session, without repeats.");
+    let unavailable = l.text("Доступно на Horizon SMP.", "Available on Horizon SMP.");
+    let empty = l.text("Сервер ещё не прислал чеков о продаже.", "No sale receipts from the server yet.");
+    let Some(rows) = receipts.filter(|rows| !rows.is_empty()) else {
+        ui.text(&ui.clip(if receipts.is_some() { empty } else { unavailable }, inner),
+            [left, top], style::MUTED, 1.0);
+        return;
+    };
+    ui.text(&ui.clip(hint, inner), [left, top], style::MUTED, 1.0);
+    let list_top = top + 16.0;
+    let capacity = ((footer - list_top) / 18.0).floor().max(1.0) as usize;
+    let pages = rows.len().div_ceil(capacity);
+    m.page = m.page.min(pages - 1);
+    let mut selected = None;
+    for (index, line) in rows.iter().skip(m.page * capacity).take(capacity).enumerate() {
+        let row = [left, list_top + 18.0 * index as f32, inner, 16.0];
+        let hovered = style::contains(row, mouse);
+        if hovered {
+            selected = Some(line);
+        }
+        ui.rounded(row, 3.0, 0xff000000 | if hovered { style::RAISED } else { style::SURFACE });
+        ui.text(&ui.clip(line, inner - 10.0), [left + 5.0, row[1] + 4.0], style::TEXT, 1.0);
+    }
+    if m.page > 0 {
+        button(ui, &mut m.hits, [left, footer, 30.0, 16.0], "", false, mouse, Some(Action::Page(-1)));
+        ui.icon(style::Icon::Back, [left + 10.0, footer + 3.0, 10.0, 10.0], style::TEXT);
+    }
+    ui.text(&format!("{}/{}", m.page + 1, pages), [left + 36.0, footer + 4.0], style::MUTED, 1.0);
+    if m.page + 1 < pages {
+        button(ui, &mut m.hits, [left + inner - 30.0, footer, 30.0, 16.0], "", false, mouse, Some(Action::Page(1)));
+        ui.icon(style::Icon::Next, [left + inner - 20.0, footer + 3.0, 10.0, 10.0], style::TEXT);
+    }
+    if let Some(line) = selected {
+        let max_width = inner - 10.0;
+        let mut remaining = line.as_str();
+        let mut detail = Vec::new();
+        let lines = ((footer - list_top - 8.0) / 12.0).floor().clamp(1.0, 5.0) as usize;
+        for index in 0..lines {
+            if remaining.is_empty() { break; }
+            if index + 1 == lines {
+                detail.push(ui.clip(remaining, max_width));
+                break;
+            }
+            let end = remaining.char_indices()
+                .map(|(index, ch)| index + ch.len_utf8())
+                .take_while(|&end| ui.width(&remaining[..end]) <= max_width)
+                .last().unwrap_or(0);
+            if end == 0 { break; }
+            let limit = if end == remaining.len() {
+                end
+            } else {
+                remaining[..end].rfind(char::is_whitespace).filter(|&index| index > 0).unwrap_or(end)
+            };
+            let (part, rest) = remaining.split_at(limit);
+            detail.push(part.to_owned());
+            remaining = rest.trim_start();
+        }
+        let total_height = 8.0 + detail.len() as f32 * 12.0;
+        let detail_top = (mouse[1] - total_height - 5.0).max(list_top);
+        ui.rounded([left, detail_top, inner, total_height], 3.0, 0xff000000 | style::BACKGROUND);
+        for (index, line) in detail.iter().enumerate() {
+            ui.text(line, [left + 5.0, detail_top + 4.0 + 12.0 * index as f32], style::TEXT, 1.0);
+        }
     }
 }
 
@@ -1148,6 +1229,10 @@ mod tests {
                     map: Some(MapSnapshot { owner: MapOwner { account: 1, epoch: 1, dimension: "minecraft:overworld".into(), remote: Some(stamp.clone()) },
                         prefs: claim_map::Preferences::default(), enabled: false, visual: Some(visualization::Settings::default()) }),
                     schematics: (tab == Tab::Schematics).then(plans::sample),
+                    receipts: (tab == Tab::Trading).then(|| vec![
+                        "Alex bought your 1 enchanted book for 800 coins (24 coins fee, 776 coins net).".into();
+                        32
+                    ]),
                 };
                 let mut canvas = Canvas::new(size);
                 let mut ui = Ui { canvas: &mut canvas, measure: &Font, prefs: style::Preferences::default() };
@@ -1161,7 +1246,7 @@ mod tests {
                 if matches!(tab, Tab::Chat | Tab::Settings) {
                     assert!(m.hits.iter().any(|(_, a)| matches!(a, Action::Language(next) if *next == language.other())));
                 }
-                if matches!(tab, Tab::Chat | Tab::Helpers | Tab::Waypoints | Tab::MapClaims | Tab::Settings | Tab::Experiments | Tab::Schematics) {
+                if matches!(tab, Tab::Chat | Tab::Helpers | Tab::Waypoints | Tab::MapClaims | Tab::Settings | Tab::Experiments | Tab::Schematics | Tab::Trading) {
                     for (i, (a, _)) in m.hits.iter().enumerate() {
                         for (b, _) in m.hits.iter().skip(i + 1) {
                             assert!(a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0]

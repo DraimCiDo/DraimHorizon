@@ -18,6 +18,7 @@ struct Mod {
 
 impl Mod {
     fn connection_boundary(&self) {
+        public_economy::reset_receipts();
         public_schematic_keys::reset();
         public_schematic_capture::reset();
         public_schematic_verify::reset();
@@ -477,6 +478,7 @@ impl Hooks for Mod {
         public_teleport::reset();
         public_trust::reset();
         public_typed::reset();
+        public_economy::reset_receipts();
         public_chat_view::reset();
         public_outgoing::reset();
         public_translation_editor::reset();

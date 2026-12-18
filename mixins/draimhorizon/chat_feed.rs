@@ -194,7 +194,7 @@ impl AuctionNotice {
         }
     }
 }
-fn auction_notice(line: &str) -> Option<AuctionNotice> {
+pub(crate) fn auction_notice(line: &str) -> Option<AuctionNotice> {
     fn listing_id(s: &str) -> bool {
         !s.is_empty() && s.len() <= 20 && s.bytes().all(|c| c.is_ascii_digit())
     }

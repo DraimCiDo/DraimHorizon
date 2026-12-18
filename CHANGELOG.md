@@ -1,5 +1,9 @@
 # История версий
 
+## 1.9.11
+
+- On Sunrise Full, J → Trading shows distinct sale receipts observed on the official Horizon SMP during the current session. It does not import history, send commands, or buy or sell anything.
+
 ## 1.9.10
 
 - On Sunrise Full, preview compatible 128 × 128 Map Art drafts after manually copying the exported .litematic into the mod's managed schematics folder and choosing it under J → Schematics → Files. The separate 32,768-block verification cap is unchanged.
