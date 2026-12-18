@@ -98,6 +98,7 @@ pub fn command(host: &mut dyn ClientHost, invocation: &mod_api::CommandInvocatio
     let dimension = host.local_player()?.dimension(host)?.to_string();
     let scope = format!("{server}#{dimension}");
     if args.trim() == "status" { return crate::public_schematic_ghost::status(host); }
+    if args.trim() == "verify" { return crate::public_schematic_verify::command(host); }
     let selected = args.trim().parse::<usize>().ok().and_then(|n| n.checked_sub(1));
     let lines = state(|s| {
         if !s.places.loaded { return vec!["Placements are loading. Try again after joining the world.".to_owned()]; }
@@ -112,8 +113,8 @@ pub fn command(host: &mut dyn ClientHost, invocation: &mod_api::CommandInvocatio
     });
     let l = crate::public_chat::settings(host).language;
     if selected.is_some() { crate::public_schematic_ghost::retry(); }
-    let help = l.text("Выберите размещение: /horizonschematic <номер>. У видимого размещения отмечается начало: красная ось X, синяя Z. Бета-проекция показывает пустые места для блоков рядом. Проверка: /horizonschematic status. Клавиши настраиваются в управлении.",
-        "Select a placement: /horizonschematic <number>. A visible placement shows its origin: red X, blue Z. The beta shows schematic blocks at empty positions nearby. Check /horizonschematic status. Bind its keys in Controls.");
+    let help = l.text("Выберите размещение: /horizonschematic <номер>. У видимого размещения отмечается начало: красная ось X, синяя Z. Бета-проекция показывает пустые места для блоков рядом. Состояние: /horizonschematic status. Сверка блоков: /horizonschematic verify. Клавиши настраиваются в управлении.",
+        "Select a placement: /horizonschematic <number>. A visible placement shows its origin: red X, blue Z. The beta shows schematic blocks at empty positions nearby. Use /horizonschematic status for the preview and /horizonschematic verify to compare blocks. Bind its keys in Controls.");
     let _ = host.chat_line(mod_api::Text::literal(help));
     for line in lines { let _ = host.chat_line(mod_api::Text::literal(line)); }
     Some(1)

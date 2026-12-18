@@ -556,7 +556,7 @@ class ClientCommandUsageTests(unittest.TestCase):
                  "horizonhelpers inventory on", "horizonhelpers tools off",
                  "horizonselection", "horizonselection corner1", "horizonselection corner2 -12 66 8",
                  "horizonselection add 0 64 1", "horizonselection clear", "horizonselection status",
-                 "horizonselection save", "horizonselection save my_build"]
+                 "horizonselection save", "horizonselection save my_build", "horizonschematic verify"]
         for line in lines:
             self.assertTrue(usage_accepts(usages[line.split()[0]], line), line)
 

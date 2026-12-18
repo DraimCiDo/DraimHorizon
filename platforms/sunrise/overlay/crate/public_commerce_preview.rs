@@ -6,12 +6,15 @@ use mod_api::{
     ClientHost, DrawContext, ItemStack, MenuClick, MenuRef, MenuSlotKind, MouseButton, ScreenView,
 };
 use std::{
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 const OPEN_WINDOW: Duration = Duration::from_secs(8);
 const REVIEW_WINDOW: Duration = Duration::from_secs(6);
+const CATALOGUE_REFRESH: Duration = Duration::from_millis(250);
+const CATALOGUE_HEADER: f32 = 34.0;
+const CATALOGUE_ROW: f32 = 44.0;
 const STORAGE: usize = 54;
 const GOODS: usize = 45;
 const LORE_LIMIT: usize = 24;
@@ -61,6 +64,7 @@ struct State {
     review: Option<Review>,
     review_press: Option<Option<Review>>,
     review_sent: Option<Container>,
+    catalogue: Option<Catalogue>,
 }
 
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -129,6 +133,7 @@ fn clear_window() {
         s.pending = None;
         s.review = None;
         s.review_sent = None;
+        s.catalogue = None;
     });
 }
 
@@ -149,17 +154,15 @@ fn title_kind(title: &str) -> Option<Kind> {
         }
         _ => {}
     }
-    auction_page(t).then_some(Kind::Auction)
+    auction_page(t).map(|_| Kind::Auction)
 }
 
-fn auction_page(title: &str) -> bool {
-    fn parse(title: &str) -> Option<(u32, u32)> {
-        let (page, balance) = title.strip_prefix("Auction House · ")?.split_once(' ')?;
-        let (page, last) = page.split_once('/')?;
-        economy::money(balance.trim().strip_suffix('c')?)?;
-        Some((page.parse().ok()?, last.parse().ok()?))
-    }
-    parse(title).is_some_and(|(page, last)| page > 0 && page <= last)
+fn auction_page(title: &str) -> Option<(u32, u32)> {
+    let (page, balance) = title.strip_prefix("Auction House · ")?.split_once(' ')?;
+    let (page, last) = page.split_once('/')?;
+    economy::money(balance.trim().strip_suffix('c')?)?;
+    let (page, last) = (page.parse::<u32>().ok()?, last.parse::<u32>().ok()?);
+    (page > 0 && page <= last).then_some((page, last))
 }
 
 fn bounded_text(text: &str) -> Option<String> {
@@ -201,6 +204,7 @@ fn activate(host: &dyn ClientHost, screen: &ScreenView<'_>) -> Option<Container>
         s.active = None;
         s.review = None;
         s.review_sent = None;
+        s.catalogue = None;
         if s.pending
             .take()
             .is_some_and(|p| p.accepts(&container.session, container.kind, now))
@@ -309,6 +313,7 @@ enum Details {
         price: economy::Coins,
         seller: String,
         count: u32,
+        ends: String,
     },
 }
 
@@ -338,7 +343,8 @@ fn details(kind: Kind, count: u32, lore: &[String]) -> Option<Details> {
             }
             let price = economy::money(one_field(lore, "Buy Now · ")?.strip_suffix(" coins")?)?;
             let seller = one_field(lore, "Seller · ")?;
-            economy::duration(one_field(lore, "Ends in ")?)?;
+            let ends = one_field(lore, "Ends in ")?;
+            economy::duration(ends)?;
             if !economy::valid_seller(seller) {
                 return None;
             }
@@ -346,6 +352,7 @@ fn details(kind: Kind, count: u32, lore: &[String]) -> Option<Details> {
                 price,
                 seller: seller.to_owned(),
                 count,
+                ends: ends.to_owned(),
             })
         }
     }
@@ -428,7 +435,7 @@ fn fresh(observed: Instant, now: Instant) -> bool {
 }
 
 fn can_review(window: &Container, revision: Option<i32>) -> Option<i32> {
-    (window.kind == Kind::Auction && auction_page(&window.title))
+    (window.kind == Kind::Auction && auction_page(&window.title).is_some())
         .then_some(revision)
         .flatten()
 }
@@ -553,6 +560,308 @@ pub fn review_released(
     true
 }
 
+#[derive(Clone)]
+struct CatalogueLot {
+    slot: usize,
+    stack: ItemStack,
+    preview: Preview,
+}
+
+struct Catalogue {
+    window: Container,
+    revision: i32,
+    inventory: [f32; 4],
+    rows: Arc<[CatalogueLot]>,
+    checked: Instant,
+    offset: usize,
+    surface: Option<([f32; 4], usize)>,
+}
+
+fn catalogue_rect(size: [f32; 2], inventory: [f32; 4]) -> Option<([f32; 4], usize)> {
+    let panel = panel_rect(
+        size,
+        inventory,
+        [inventory[0] + inventory[2], inventory[1]],
+        true,
+    )?;
+    let top = panel[1] + panel[3] + 8.0;
+    let available = size[1] - top - 8.0 - CATALOGUE_HEADER;
+    if !available.is_finite() || available < CATALOGUE_ROW {
+        return None;
+    }
+    let count = ((available / CATALOGUE_ROW) as usize).min(GOODS);
+    Some((
+        [
+            panel[0],
+            top,
+            panel[2],
+            CATALOGUE_HEADER + count as f32 * CATALOGUE_ROW,
+        ],
+        count,
+    ))
+}
+
+fn visible_goods_slot(boxes: &[Option<[f32; 4]>], inventory: [f32; 4], slot: usize) -> bool {
+    if !goods_slot(Kind::Auction, slot) || !inventory.iter().all(|n| n.is_finite()) {
+        return false;
+    }
+    let Some([x, y, w, h]) = boxes.get(slot).copied().flatten() else {
+        return false;
+    };
+    x >= inventory[0]
+        && y >= inventory[1]
+        && x + w <= inventory[0] + inventory[2]
+        && y + h <= inventory[1] + inventory[3]
+        && item_hover(boxes, [x + w / 2.0, y + h / 2.0], Kind::Auction) == Some(slot)
+}
+
+fn catalogue_current(
+    host: &dyn ClientHost,
+    screen: &ScreenView<'_>,
+    window: &Container,
+    revision: i32,
+) -> bool {
+    current_container(host, screen).as_ref() == Some(window)
+        && window.menu.state_id(host) == Some(revision)
+        && matches!(window.menu.carried(host), Some(None))
+}
+
+fn catalogue_rows(
+    host: &dyn ClientHost,
+    screen: &ScreenView<'_>,
+    window: &Container,
+    revision: i32,
+    boxes: &[Option<[f32; 4]>],
+) -> Option<Arc<[CatalogueLot]>> {
+    let mut rows = Vec::new();
+    for slot in (0..GOODS).filter(|slot| visible_goods_slot(boxes, screen.rect, *slot)) {
+        let Some(stack) = window.menu.slot(host, slot)? else {
+            continue;
+        };
+        let Some(preview) = preview(host, &stack, Kind::Auction) else {
+            continue;
+        };
+        rows.push(CatalogueLot {
+            slot,
+            stack,
+            preview,
+        });
+    }
+    catalogue_current(host, screen, window, revision).then(|| rows.into())
+}
+
+fn row_offset(offset: usize, total: usize, shown: usize, wheel: f64) -> usize {
+    let last = total.saturating_sub(shown);
+    if !wheel.is_finite() || wheel == 0.0 {
+        return offset.min(last);
+    }
+    if wheel < 0.0 {
+        offset.saturating_add(1).min(last)
+    } else {
+        offset.saturating_sub(1).min(last)
+    }
+}
+
+pub fn catalogue_scrolled(host: &dyn ClientHost, screen: &ScreenView<'_>, wheel: f64) -> bool {
+    if !wheel.is_finite() || wheel == 0.0 || screen.id != "inventory" || !review_enabled(host) {
+        return false;
+    }
+    let Some((window, revision)) = state(|s| {
+        let c = s.catalogue.as_ref()?;
+        let (rect, _) = c.surface?;
+        (screen.rect == c.inventory && style::contains(rect, screen.mouse))
+            .then(|| (c.window.clone(), c.revision))
+    }) else {
+        return false;
+    };
+    if !catalogue_current(host, screen, &window, revision) {
+        return false;
+    }
+    state(|s| {
+        let Some(c) = s
+            .catalogue
+            .as_mut()
+            .filter(|c| c.window == window && c.revision == revision && c.inventory == screen.rect)
+        else {
+            return false;
+        };
+        let Some((rect, shown)) = c.surface else {
+            return false;
+        };
+        if !style::contains(rect, screen.mouse) {
+            return false;
+        }
+        c.offset = row_offset(c.offset, c.rows.len(), shown, wheel);
+        true
+    })
+}
+
+fn draw_catalogue(
+    host: &dyn ClientHost,
+    screen: &ScreenView<'_>,
+    draw: &mut dyn DrawContext,
+    window: &Container,
+    boxes: &[Option<[f32; 4]>],
+) {
+    let prior = state(|s| s.catalogue.take());
+    let Some((page, pages)) = auction_page(&window.title) else {
+        return;
+    };
+    let Some(revision) = window.menu.state_id(host) else {
+        return;
+    };
+    let language = public_chat::state(|s| s.settings.language);
+    let mut cached = prior.filter(|c| c.window == *window);
+    let now = Instant::now();
+    public_chat_view::draw_on_screen(host, draw, |host, ui| {
+        let Some((rect, capacity)) = catalogue_rect(ui.canvas.size(), screen.rect) else {
+            return;
+        };
+        if !catalogue_current(host, screen, window, revision) {
+            return;
+        }
+        let previous = cached.take();
+        let offset = previous.as_ref().map_or(0, |p| p.offset);
+        let fresh = previous.filter(|p| {
+            p.revision == revision
+                && p.inventory == screen.rect
+                && now
+                    .checked_duration_since(p.checked)
+                    .is_some_and(|age| age < CATALOGUE_REFRESH)
+        });
+        let (rows, checked) = if let Some(p) = fresh {
+            (p.rows, p.checked)
+        } else {
+            let Some(rows) = catalogue_rows(host, screen, window, revision, boxes) else {
+                return;
+            };
+            (rows, now)
+        };
+        let offset = row_offset(offset, rows.len(), capacity, 0.0);
+        let visible = rows.iter().skip(offset).take(capacity);
+        if !visible.clone().all(|lot| {
+            visible_goods_slot(boxes, screen.rect, lot.slot)
+                && window
+                    .menu
+                    .slot(host, lot.slot)
+                    .flatten()
+                    .is_some_and(|stack| {
+                        stack.count() == lot.stack.count() && stack.is_stackable_with(&lot.stack)
+                    })
+        }) || !catalogue_current(host, screen, window, revision)
+        {
+            return;
+        }
+        let [x, y, w, _] = rect;
+        let width = w - 12.0;
+        ui.rounded(rect, 3.0, 0xee172132);
+        ui.text(
+            &ui.clip(
+                language.text("Лоты на странице", "Listings on this page"),
+                width,
+            ),
+            [x + 6.0, y + 6.0],
+            style::TEXT,
+            0.9,
+        );
+        let subtitle = if rows.len() > capacity {
+            format!(
+                "{page}/{pages} · {}–{} / {}",
+                offset + 1,
+                (offset + capacity).min(rows.len()),
+                rows.len()
+            )
+        } else {
+            format!(
+                "{page}/{pages} · {} {}",
+                language.text("лот.", "lots"),
+                rows.len()
+            )
+        };
+        ui.text(
+            &ui.clip(&subtitle, width),
+            [x + 6.0, y + 18.0],
+            style::MUTED,
+            0.8,
+        );
+        if rows.len() > capacity {
+            ui.text(
+                &ui.clip(language.text("Колесо: список", "Wheel: scroll list"), width),
+                [x + 6.0, y + 27.0],
+                style::MUTED,
+                0.65,
+            );
+        }
+        if rows.is_empty() {
+            ui.text(
+                &ui.clip(
+                    language.text("Нет проверенных лотов", "No verified listings"),
+                    width,
+                ),
+                [x + 6.0, y + CATALOGUE_HEADER + 3.0],
+                style::MUTED,
+                0.8,
+            );
+        }
+        for (i, lot) in visible.enumerate() {
+            let row_y = y + CATALOGUE_HEADER + i as f32 * CATALOGUE_ROW;
+            if style::contains([x, row_y, w, CATALOGUE_ROW], screen.mouse)
+                && let Some([sx, sy, sw, sh]) = boxes[lot.slot]
+            {
+                ui.fill([x + 2.0, row_y, w - 4.0, CATALOGUE_ROW], 0x99394c62);
+                for edge in [
+                    [sx, sy, sw, 1.0],
+                    [sx, sy + sh - 1.0, sw, 1.0],
+                    [sx, sy, 1.0, sh],
+                    [sx + sw - 1.0, sy, 1.0, sh],
+                ] {
+                    ui.fill(edge, 0xff000000 | style::GOOD);
+                }
+            }
+            let Details::Lot {
+                price,
+                seller,
+                count,
+                ends,
+            } = &lot.preview.details
+            else {
+                continue;
+            };
+            let fields = [
+                format!("{count} × {}", lot.preview.title),
+                format!(
+                    "{} · {} {}",
+                    language.text("Всего", "Total"),
+                    economy::fmt(*price),
+                    language.text("мон.", "coins")
+                ),
+                format!("{} · {seller}", language.text("Продавец", "Seller")),
+                format!("{} · {ends}", language.text("Осталось", "Ends in")),
+            ];
+            for (row, label) in fields.iter().enumerate() {
+                ui.text(
+                    &ui.clip(label, width),
+                    [x + 6.0, row_y + 2.0 + row as f32 * 10.0],
+                    if row == 0 { style::TEXT } else { style::MUTED },
+                    0.8,
+                );
+            }
+        }
+        let surface = (rows.len() > capacity).then_some((rect, capacity));
+        state(|s| {
+            s.catalogue = Some(Catalogue {
+                window: window.clone(),
+                revision,
+                inventory: screen.rect,
+                rows,
+                checked,
+                offset,
+                surface,
+            })
+        });
+    });
+}
+
 pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawContext) {
     let Some(window) = activate(host, screen) else {
         return;
@@ -561,19 +870,31 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
         clear_window();
         return;
     }
-    let held = state(|s| s.review.take());
-    if !matches!(window.menu.carried(host), Some(None)) {
+    let empty_cursor = matches!(window.menu.carried(host), Some(None));
+    let held = state(|s| {
+        if window.kind != Kind::Auction || !empty_cursor {
+            s.catalogue = None;
+        }
+        s.review.take()
+    });
+    if !empty_cursor {
         return;
     }
-    let Some(kinds) = window.menu.slot_kinds(host) else {
-        return;
-    };
-    let Some(boxes) = window.menu.slot_boxes(host) else {
+    let (Some(kinds), Some(boxes)) = (window.menu.slot_kinds(host), window.menu.slot_boxes(host))
+    else {
+        state(|s| s.catalogue = None);
         return;
     };
     let hover = item_hover(&boxes, screen.mouse, window.kind);
-    if (hover.is_none() && held.is_none()) || !top_slots(&kinds) || !identified(host, &window) {
+    if !(window.kind == Kind::Auction || hover.is_some() || held.is_some())
+        || !top_slots(&kinds)
+        || !identified(host, &window)
+    {
+        state(|s| s.catalogue = None);
         return;
+    }
+    if window.kind == Kind::Auction {
+        draw_catalogue(host, screen, draw, &window, &boxes);
     }
     let observed = hover.and_then(|slot| {
         let stack = window.menu.slot(host, slot).flatten()?;
@@ -627,6 +948,7 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
             price,
             seller,
             count,
+            ..
         } => [
             format!(
                 "{count} × · {} {}",
@@ -817,6 +1139,7 @@ mod tests {
                 price: 150_000,
                 seller: "nal3xon".into(),
                 count: 16,
+                ends: "1d 19h".into(),
             })
         );
         let mut ambiguous = lot.clone();
@@ -856,10 +1179,13 @@ mod tests {
 
     #[test]
     fn review_requires_paged_auction_and_a_fresh_unmodified_press() {
-        assert!(auction_page("Auction House · 1/5            0c"));
-        assert!(!auction_page("Auction House"));
-        assert!(!auction_page("Review Listing #787           0c"));
-        assert!(!auction_page("Auction House · 1/5 0c confirmation"));
+        assert_eq!(
+            auction_page("Auction House · 1/5            0c"),
+            Some((1, 5))
+        );
+        assert_eq!(auction_page("Auction House"), None);
+        assert_eq!(auction_page("Review Listing #787           0c"), None);
+        assert_eq!(auction_page("Auction House · 1/5 0c confirmation"), None);
         assert!(deliberate_press(0, 0, false));
         assert!(!deliberate_press(1, 0, false));
         assert!(!deliberate_press(0, 1, false));
@@ -888,6 +1214,40 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn catalogue_reads_only_unique_visible_storage_lot_slots() {
+        let inventory = [200.0, 60.0, 176.0, 174.0];
+        let mut boxes = vec![None; STORAGE + 36];
+        boxes[8] = Some([210.0, 80.0, 16.0, 16.0]);
+        boxes[4] = Some([230.0, 80.0, 16.0, 16.0]);
+        boxes[46] = Some([250.0, 80.0, 16.0, 16.0]);
+        boxes[STORAGE] = Some([270.0, 80.0, 16.0, 16.0]);
+        assert!(visible_goods_slot(&boxes, inventory, 8));
+        assert!(!visible_goods_slot(&boxes, inventory, 4));
+        assert!(!visible_goods_slot(&boxes, inventory, 46));
+        assert!(!visible_goods_slot(&boxes, inventory, STORAGE));
+        boxes[STORAGE] = boxes[8];
+        assert!(!visible_goods_slot(&boxes, inventory, 8));
+        boxes[8] = Some([192.0, 80.0, 16.0, 16.0]);
+        assert!(!visible_goods_slot(&boxes, inventory, 8));
+    }
+
+    #[test]
+    fn catalogue_layout_and_wheel_do_not_change_server_pages() {
+        let inventory = [200.0, 60.0, 176.0, 174.0];
+        let (r, rows) = catalogue_rect([640.0, 350.0], inventory).unwrap();
+        assert!(rows >= 3);
+        assert!(r[0] + r[2] <= inventory[0] - 8.0);
+        assert!(r[1] >= inventory[1] + 65.0);
+        assert!(r[1] + r[3] <= 350.0);
+        assert!(catalogue_rect([320.0, 220.0], [72.0, 20.0, 176.0, 174.0]).is_none());
+        assert_eq!(row_offset(0, 40, 4, -999.0), 1);
+        assert_eq!(row_offset(36, 40, 4, -1.0), 36);
+        assert_eq!(row_offset(8, 3, 4, 0.0), 0);
+        assert_eq!(row_offset(0, 40, 4, 1.0), 0);
+        assert_eq!(row_offset(3, 40, 4, f64::NAN), 3);
     }
 
     #[test]

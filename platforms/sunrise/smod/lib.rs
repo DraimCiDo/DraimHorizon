@@ -20,6 +20,7 @@ impl Mod {
     fn connection_boundary(&self) {
         public_schematic_keys::reset();
         public_schematic_capture::reset();
+        public_schematic_verify::reset();
         public_claims::leave();
         native_session::clear();
         self.session.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -70,6 +71,7 @@ impl Hooks for Mod {
         public_schematic_keys::tick(host);
         public_schematic_ghost::tick(&*host);
         public_schematic_capture::tick(host);
+        public_schematic_verify::tick(host);
         public_chat::tick(&*host);
         if !TEST_PREVIEW { public_claims_memory::tick(host); }
         public_outgoing::tick(host);
@@ -198,6 +200,9 @@ impl Hooks for Mod {
         event: &mut ScreenMouseScrolledPreEvent<'_>,
     ) -> mod_api::Flow {
         if event.screen.id == "inventory" && public_inventory_sort::editing() { return mod_api::Flow::Cancel; }
+        if public_commerce_preview::catalogue_scrolled(&*host, event.screen, event.scroll[1]) {
+            return mod_api::Flow::Cancel;
+        }
         if public_map::scrolled(&*host, event.screen, event.scroll[1]) {
             return mod_api::Flow::Cancel;
         }
@@ -421,6 +426,7 @@ impl Hooks for Mod {
     fn client_resources_reloaded(&self, _: &dyn mod_api::ClientReloadHost, _: &mut mod_api::ClientResourcesReloadedEvent) {
         public_schematic_ghost::reload_models();
         public_schematic_capture::reload();
+        public_schematic_verify::reset();
     }
 
     fn client_stopping(&self, _: &mut dyn ClientHost, _: &mut mod_api::ClientStoppingEvent) {
@@ -433,6 +439,7 @@ impl Hooks for Mod {
         public_click::suspend(host);
         public_schematic_keys::reset();
         public_schematic_capture::reset();
+        public_schematic_verify::reset();
         public_player_helpers::cancel(host);
         seed_world::reset();
         public_click::reset();

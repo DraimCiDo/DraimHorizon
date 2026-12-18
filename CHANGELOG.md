@@ -1,5 +1,10 @@
 # История версий
 
+## 1.9.1
+
+- On Sunrise, add a read-only catalogue of verified buy-now auction lots on the open page, with quantities, total prices, sellers and expiry text. Hover a row to locate its native slot.
+- On Sunrise, add one-time local verification of a selected saved schematic against resident chunk snapshots. Distinguish matched, missing, mismatched, unloaded and unreadable blocks.
+
 ## 1.9.0
 
 - On Sunrise, add a guarded Review listing button for verified buy-now auction lots. It opens only the server's review screen, never a purchase.

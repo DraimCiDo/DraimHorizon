@@ -20,18 +20,18 @@ const RESOLVE_PER_TICK: usize = 48;
 const RANGE_SQUARED: f64 = 48.0 * 48.0;
 const COLOR: u32 = 0xaaff_ffff;
 
-type Cell = ([i32; 3], usize);
+pub(crate) type Cell = ([i32; 3], usize);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Key {
+pub(crate) struct Key {
     owner: (u128, u64),
-    placement: Placement,
+    pub(crate) placement: Placement,
 }
 
 #[derive(Debug)]
-struct Shape {
-    cells: Vec<Cell>,
-    palette: Vec<String>,
+pub(crate) struct Shape {
+    pub(crate) cells: Vec<Cell>,
+    pub(crate) palette: Vec<String>,
 }
 
 #[derive(Default)]
@@ -46,7 +46,7 @@ struct Preview {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Failure {
+pub(crate) enum Failure {
     File,
     Invalid,
     TooLarge,
@@ -97,7 +97,12 @@ pub(crate) fn reload_models() {
 }
 
 fn selected(host: &dyn ClientHost) -> Option<Key> {
-    if !host.on("draimhorizon") || !host.playing() {
+    host.playing().then(|| selection(host)).flatten()
+}
+
+/// Command callbacks can run with the chat screen still open.
+pub(crate) fn selection(host: &dyn ClientHost) -> Option<Key> {
+    if !host.on("draimhorizon") {
         return None;
     }
     let player = host.local_player()?;
@@ -109,7 +114,7 @@ fn selected(host: &dyn ClientHost) -> Option<Key> {
     Some(Key { owner, placement })
 }
 
-fn directory(host: &dyn ClientHost) -> PathBuf {
+pub(crate) fn directory(host: &dyn ClientHost) -> PathBuf {
     crate::data_storage::settings_data_dir(|| {
         host.instance_dir()
             .join("sunrise-mods/.sunrise-mod-data/draimhorizon")
@@ -142,6 +147,25 @@ fn serialized(state: &schematic::BlockState) -> String {
 }
 
 fn read_shapes(directory: &Path, placement: &Placement) -> Result<Shape, Failure> {
+    let (blueprint, directory) = read_blueprint(directory, placement)?;
+    let layers = read_layers(&directory.join("schematic_layers"))?;
+    prepare(blueprint, placement, layers, MAX_SHAPE)
+}
+
+/// Verification deliberately ignores the visual layer preference.
+pub(crate) fn read_all(
+    directory: &Path,
+    placement: &Placement,
+    max_blocks: usize,
+) -> Result<Shape, Failure> {
+    let (blueprint, _) = read_blueprint(directory, placement)?;
+    prepare(blueprint, placement, (LayerMode::All, 0), max_blocks)
+}
+
+fn read_blueprint(
+    directory: &Path,
+    placement: &Placement,
+) -> Result<(schematic::Blueprint, PathBuf), Failure> {
     if !schematic::safe_filename(&placement.file) {
         return Err(Failure::File);
     }
@@ -166,8 +190,7 @@ fn read_shapes(directory: &Path, placement: &Placement) -> Result<Shape, Failure
     let bytes = bounded(file, MAX_COMPRESSED)?;
     let plain = unpack(bytes)?;
     let shape = schematic::decode(&plain).map_err(|_| Failure::Invalid)?;
-    let layers = read_layers(&directory.join("schematic_layers"))?;
-    prepare(shape, placement, layers)
+    Ok((shape, directory))
 }
 
 fn unpack(bytes: Vec<u8>) -> Result<Vec<u8>, Failure> {
@@ -199,8 +222,9 @@ fn prepare(
     shape: schematic::Blueprint,
     placement: &Placement,
     layers: (LayerMode, i32),
+    max_blocks: usize,
 ) -> Result<Shape, Failure> {
-    if shape.blocks.len() > MAX_SHAPE {
+    if shape.blocks.len() > max_blocks {
         return Err(Failure::TooLarge);
     }
     let shape = shape
@@ -396,7 +420,7 @@ pub(crate) fn submit(
 
 pub(crate) fn status(host: &mut dyn ClientHost) -> Option<i32> {
     let l = crate::public_chat::settings(host).language;
-    let key = selected(host);
+    let key = selection(host);
     let message = update(|p| match (&key, p.key == key, p.loaded.as_ref()) {
         (None, _, _) => l
             .text(
@@ -456,7 +480,7 @@ mod tests {
                 ),
             ],
         };
-        let shape = prepare(blueprint, &placement(), (LayerMode::Single, 1)).unwrap();
+        let shape = prepare(blueprint, &placement(), (LayerMode::Single, 1), MAX_SHAPE).unwrap();
         assert_eq!(shape.cells, vec![([5, 65, -1], 0)]);
         assert_eq!(
             shape.palette,
