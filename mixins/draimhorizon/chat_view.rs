@@ -751,6 +751,33 @@ pub(super) fn mouse(
     }
 }
 
+/// `text`, but a staff badge word inside `value` sits on a pill in its rank colour.
+fn sender_text(
+    game: &Game<'_>,
+    batch: &mut HudBatch,
+    entry: &model::Entry,
+    value: &str,
+    position: [f32; 2],
+    rgb: u32,
+    alpha: f32,
+) {
+    let [x, y] = position;
+    let (Some(rank), Some((before, badge, after))) = (entry.rank, entry.split_badge(value)) else {
+        text(game, batch, value, position, rgb, alpha);
+        return;
+    };
+    text(game, batch, before, position, rgb, alpha);
+    let bx = x + game.native_text_width(before);
+    let bw = game.native_text_width(badge);
+    ui::fill(
+        game,
+        batch,
+        [bx - 1.0, y - 1.0, bw + 2.0, 10.0],
+        ((alpha * 80.0) as u32) << 24 | rank.color(),
+    );
+    text(game, batch, badge, [bx, y], rank.color(), alpha);
+    text(game, batch, after, [bx + bw, y], rgb, alpha);
+}
 fn text(
     game: &Game<'_>,
     batch: &mut HudBatch,
@@ -865,12 +892,21 @@ fn draw_card(
                     );
                     tx += 15.0;
                 }
-                text(game, batch, row, [tx, y + metrics.text_y], color, alpha);
+                sender_text(
+                    game,
+                    batch,
+                    entry,
+                    row,
+                    [tx, y + metrics.text_y],
+                    color,
+                    alpha,
+                );
                 return;
             }
-            text(
+            sender_text(
                 game,
                 batch,
+                entry,
                 row,
                 [tx, y + metrics.text_y],
                 if entry.kind == model::Kind::Death {
@@ -888,7 +924,7 @@ fn draw_card(
             if i == 0
                 && let Some(body) = row.strip_prefix(&prefix)
             {
-                text(game, batch, &prefix, [tx, line_y], color, alpha);
+                sender_text(game, batch, entry, &prefix, [tx, line_y], color, alpha);
                 text(
                     game,
                     batch,
@@ -915,7 +951,15 @@ fn draw_card(
             );
         }
     } else {
-        text(game, batch, &name, [tx, y + metrics.header_y], color, alpha);
+        sender_text(
+            game,
+            batch,
+            entry,
+            &name,
+            [tx, y + metrics.header_y],
+            color,
+            alpha,
+        );
         if entry.show_original {
             text(
                 game,

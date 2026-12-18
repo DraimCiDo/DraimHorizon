@@ -26,6 +26,7 @@ struct Pending {
     token: String,
     button: scan::Button,
     at: u64,
+    review_id: Option<u64>,
 }
 #[derive(Clone)]
 enum Hit {
@@ -37,15 +38,11 @@ enum Hit {
     Search,
     Standard,
     Sort,
-    /// A lot of the catalogue, by its auction number.
     Lot(u64),
     /// A server command for a page the catalogue does not replace.
     Command(&'static str),
     /// Walk the auction again.
     Refresh,
-    Buy,
-    /// The "ask before buying" switch inside the confirmation.
-    AskToggle,
 }
 /// A server page turn requested by the pager, applied when the server's window changes.
 #[derive(Clone, Copy)]
@@ -60,6 +57,7 @@ enum Nav {
 struct State {
     icons: Vec<(usize, horizon_client::items::ItemStack)>,
     token: String,
+    scope: String,
     query: TextInput,
     watch_edit: Option<(String, TextInput)>,
     focus: bool,
@@ -89,13 +87,11 @@ struct State {
     catalog_pages: usize,
     /// 0 = unit price, 1 = lot price, 2 = ending soonest, 3 = newest.
     catalog_sort: u8,
-    /// The lot, as the player saw it, whose purchase waits for confirmation.
-    buy: Option<economy::Listing>,
     /// The catalogue's order while it is browsed: lots keep their places as data arrives.
     order: Vec<u64>,
     order_key: (String, u8),
     /// The cards on screen as drawn, so a click acts on what was seen, not on newer data.
-    shown: HashMap<u64, economy::Listing>,
+    shown: HashMap<u64, scan::LotLocation>,
     /// A confirmed server command, sent on the next frame.
     command: Option<String>,
     /// Item stacks seen for each lot, for icons and the item tooltip.
@@ -105,8 +101,15 @@ struct State {
     refresh: Option<String>,
     /// Close the window on the next frame.
     close: bool,
-    /// Flip "ask before buying" on the next frame (it needs the game to save).
-    ask_toggle: bool,
+    seek: Option<scan::ReviewSeek>,
+}
+impl State {
+    fn cancel_navigation(&mut self) {
+        self.seek = None;
+        self.pending = None;
+        self.action = None;
+        self.nav = None;
+    }
 }
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
@@ -137,14 +140,18 @@ fn toggle_view(game: &Game<'_>, kind: scan::Kind) {
     data::cancel_scan();
     data::configure(game, view_key(kind), 1);
     state(|s| {
-        s.pending = None;
-        s.action = None;
+        s.cancel_navigation();
+        s.session.leave();
         s.focus = false;
         s.watch_edit = None;
         s.hits.clear();
     });
 }
 fn live(game: &Game<'_>) -> Option<(scan::Page, String)> {
+    let (scope, _) = client::scope(game)?;
+    if !state(|s| s.scope == scope) {
+        return None;
+    }
     // While the catalogue walks the auction a page change is not yet parsed for a frame or
     // two; the walk's last page stands in so the server's own page is never drawn or clicked.
     let page = data::server_page(game).or_else(|| data::catalog_hold(game))?;
@@ -159,6 +166,18 @@ pub(super) fn frame(game: &mut Game<'_>) {
         reset();
         return;
     }
+    let Some((scope, _)) = client::scope(game) else {
+        reset();
+        return;
+    };
+    state(|s| {
+        if s.scope != scope {
+            *s = State {
+                scope,
+                ..State::default()
+            };
+        }
+    });
     if game.screen == Screen::Inventory {
         let mut icons = Vec::new();
         let _ = game.menu_session(|menu, _, _| {
@@ -182,10 +201,18 @@ pub(super) fn frame(game: &mut Game<'_>) {
         });
     }
     if state(|s| std::mem::take(&mut s.close)) && game.screen == Screen::Inventory {
+        state(State::cancel_navigation);
         data::cancel_scan();
         game.close_container();
         game.screen = Screen::Playing;
         game.capture(true);
+    }
+    if game.screen != Screen::Inventory {
+        state(|s| {
+            s.cancel_navigation();
+            s.focus = false;
+            s.hits.clear();
+        });
     }
     if let Some(command) = state(|s| s.command.take()) {
         game.send_unattended_command(&command);
@@ -209,7 +236,7 @@ pub(super) fn frame(game: &mut Game<'_>) {
     }
     if let Some(p) = action {
         let ok = data::now().saturating_sub(p.at) <= 10_000
-            && data::server_click(game, &p.token, &p.button, p.at);
+            && data::server_click(game, &p.token, &p.button, p.at, p.review_id, None);
         state(|s| {
             if !ok {
                 s.nav = None;
@@ -225,18 +252,61 @@ pub(super) fn frame(game: &mut Game<'_>) {
             }
         });
     }
-    // A server swapping one window for the next must not end the catalogue session under the
-    // player; a window that stays closed does, and the next opening is a new session.
-    let open = game.screen == Screen::Inventory;
-    let now = data::now();
+    seek(game);
     state(|s| {
-        if !open {
-            s.pending = None;
-            s.focus = false;
-            s.hits.clear();
+        s.session
+            .window(game.screen == Screen::Inventory, data::now());
+    });
+}
+fn seek(game: &mut Game<'_>) {
+    let Some(mut pending) = state(|s| s.seek.take()) else {
+        return;
+    };
+    let now = data::now();
+    if game.screen != Screen::Inventory
+        || !data::read(|_, prefs, _, _| prefs.flag("custom_auction"))
+    {
+        return;
+    }
+    let stop = |notice: &str| state(|s| s.notice = notice.into());
+    if pending.expired(now) {
+        stop(t(
+            "Лот не найден · обновите каталог",
+            "Lot not found · refresh the catalogue",
+        ));
+        return;
+    }
+    let Some((page, token)) = data::server_page(game) else {
+        state(|s| s.seek = Some(pending));
+        return;
+    };
+    let (button, next) = match pending.step(&page, &token, now) {
+        scan::ReviewStep::Wait => {
+            state(|s| s.seek = Some(pending));
+            return;
         }
-        if s.session.window(open, now) {
-            s.buy = None;
+        scan::ReviewStep::Cancel => {
+            stop(t(
+                "Лот или страница изменились · выберите лот заново",
+                "The lot or page changed · choose the lot again",
+            ));
+            return;
+        }
+        scan::ReviewStep::Navigate(button, next) => (button, Some(next)),
+        scan::ReviewStep::Review(button) => (button, None),
+    };
+    if !data::server_click(game, &token, &button, now, None, Some(&pending)) {
+        stop(t(
+            "Окно изменилось · выберите лот заново",
+            "The window changed · choose the lot again",
+        ));
+        return;
+    }
+    state(|s| {
+        s.nav = Some(Nav::Other);
+        if let Some((next, (current, _))) = next.zip(page.position) {
+            pending.advance(token, current, next);
+            s.seek = Some(pending);
         }
     });
 }
@@ -258,11 +328,13 @@ fn ago(ms: u64) -> String {
 /// The auction's start page, where the catalogue walk begins.
 fn auction_home(page: &scan::Page) -> bool {
     page.family == scan::Kind::Auction
-        && page.buttons.iter().any(|b| {
+        && (page.buttons.iter().any(|b| {
             b.slot == 10
                 && b.item == "minecraft:nether_star"
                 && (b.name.starts_with("All listings (") || b.name.starts_with("Все лоты ("))
         })
+            // The current layout opens on the first page of the unfiltered listings.
+            || page.position.is_none_or(|(page, _)| page == 1) && scan::unfiltered(page))
 }
 /// Panel size: compact by default, larger on request for big screens.
 fn panel(batch: &HudBatch) -> [f32; 4] {
@@ -334,7 +406,7 @@ fn lot_title(game: &Game<'_>, l: &economy::Listing) -> String {
     format!("{name} ×{}", l.count)
 }
 /// The whole auction as one list: every lot found by the walk, searched and sorted locally,
-/// with one pager. Buying sends `/ah buy <number>` after a confirmation.
+/// with one pager. A selection opens the native review; it does not buy.
 fn render_catalog(
     game: &Game<'_>,
     batch: &mut HudBatch,
@@ -350,13 +422,14 @@ fn render_catalog(
     s.hover = None;
     s.hover_lot = None;
     s.control_tip = None;
-    let (mut lots, scanning, pages, finished, balance, caps, generation) =
+    let (mut lots, scanning, pages, finished, partial, balance, caps, generation) =
         data::read(|book, _, status, _| {
             (
                 book.listings.values().cloned().collect::<Vec<_>>(),
                 status.catalog,
                 status.pages,
                 status.catalog_at,
+                matches!(status.message, data::Message::ScanPartial),
                 book.balance.map(|(v, _)| v),
                 book.auction_watch.clone(),
                 book.generation,
@@ -436,6 +509,12 @@ fn render_catalog(
             ),
             (false, None) => format!("Refreshing · page {} · {total} lots", pages.max(1)),
         }
+    } else if partial {
+        t(
+            "Частичный обход · сохранённые лоты не удалены",
+            "Partial scan · saved listings retained",
+        )
+        .to_string()
     } else if finished > 0 {
         let age = ago(now.saturating_sub(finished));
         if russian() {
@@ -644,7 +723,9 @@ fn render_catalog(
     let gw = (w - 16.0 + 4.0) / cols as f32;
     for (i, l) in lots.iter().skip(s.catalog_page * per).take(per).enumerate() {
         let saved = l.generation != generation;
-        s.shown.insert(l.id, l.clone());
+        if !saved && let Some(location) = data::lot_location(l.id) {
+            s.shown.insert(l.id, location);
+        }
         if !s.stacks.contains_key(&l.id) {
             // The exact stack saved with the lot; a plain stack when there is none.
             let stack = data::saved_stack(l.id)
@@ -807,17 +888,10 @@ fn render_catalog(
         )
         .into()
     } else {
-        if data::read(|_, prefs, _, _| prefs.flag("confirm_buy")) {
-            t(
-                "ЛКМ купить · ПКМ порог цены · F8 окно сервера",
-                "LMB buy · RMB price alert · F8 server window",
-            )
-        } else {
-            t(
-                "ЛКМ купить сразу · ПКМ порог цены · F8 окно сервера",
-                "LMB buys at once · RMB price alert · F8 server window",
-            )
-        }
+        t(
+            "ЛКМ открыть лот · ПКМ порог цены · F8 окно сервера",
+            "LMB review lot · RMB price alert · F8 server window",
+        )
         .into()
     };
     ui::text(
@@ -832,189 +906,7 @@ fn render_catalog(
         0xb8cdce,
         false,
     );
-    if let Some(shown) = s.buy.clone() {
-        render_buy(game, batch, s, screen, shown, balance);
-    }
 }
-/// The purchase confirmation: what, from whom, for how much, and the command it sends.
-fn render_buy(
-    game: &Game<'_>,
-    batch: &mut HudBatch,
-    s: &mut State,
-    screen: &crate::game::native_hooks::NativeScreenView<'_>,
-    l: economy::Listing,
-    balance: Option<economy::Coins>,
-) {
-    use crate::game::claim_borders_ui_style as style;
-    s.hits.clear();
-    s.hover = None;
-    s.hover_lot = None;
-    s.control_tip = None;
-    // The dialog shows the lot as it was chosen; newer data never rewrites it silently.
-    let now = data::now();
-    let (ready, state_now) =
-        data::read(|book, _, _, _| (book.buy_ready(&l, now), book.lot_state(l.id, now)));
-    let form = style::DialogLayout::new([batch.width, batch.height], [360.0, 224.0]);
-    let [mx, _, mw, _] = form.panel;
-    game.native_fill(batch, [0.0, 0.0, batch.width, batch.height], 0x9009111c);
-    ui::popup_frame(
-        game,
-        batch,
-        form.panel,
-        if l.bid {
-            ui::Icon::Info
-        } else {
-            ui::Icon::Shield
-        },
-        if l.bid {
-            t("Лот с торгами", "Auction lot")
-        } else {
-            t("Подтвердите покупку", "Confirm purchase")
-        },
-    );
-    let [bx, by, _, _] = form.body;
-    if let Some(icon) = lot_icon(game, s, &l) {
-        game.draw_item(batch, &icon, bx, by);
-    }
-    ui::text(
-        game,
-        batch,
-        &ui::clip(game, &lot_title(game, &l), mw - 48.0),
-        [bx + 22.0, by + 4.0],
-        style::TEXT,
-        false,
-    );
-    let mut lines = vec![if russian() {
-        format!("Продавец: {} · осталось {}", l.seller, time_left(&l))
-    } else {
-        format!("Seller: {} · {} left", l.seller, time_left(&l))
-    }];
-    if l.bid {
-        lines.push(if russian() {
-            format!("Текущая ставка: {}", coins(l.cost))
-        } else {
-            format!("Current bid: {}", coins(l.cost))
-        });
-        lines.push(
-            t(
-                "Ставки делаются в виде сервера (F8).",
-                "Bids are placed in the server view (F8).",
-            )
-            .into(),
-        );
-    } else {
-        lines.push(if russian() {
-            format!("Цена: {} · {}", coins(l.cost), unit(&l))
-        } else {
-            format!("Price: {} · {}", coins(l.cost), unit(&l))
-        });
-        if let Some(balance) = balance {
-            lines.push(if balance < l.cost {
-                t(
-                    "Похоже, монет не хватает.",
-                    "You may not have enough coins.",
-                )
-                .into()
-            } else if russian() {
-                format!("После покупки: {}", coins(balance - l.cost))
-            } else {
-                format!("After buying: {}", coins(balance - l.cost))
-            });
-        }
-        lines.push(if russian() {
-            format!("Покупка сразу: /ah buy {} · без отмены", l.id)
-        } else {
-            format!("Buys at once: /ah buy {} · cannot be undone", l.id)
-        });
-    }
-    for (i, line) in lines.iter().enumerate() {
-        ui::text(
-            game,
-            batch,
-            &ui::clip(game, line, mw - 24.0),
-            [mx + 12.0, by + 26.0 + i as f32 * 12.0],
-            if line.contains("enough") || line.contains("хватает") {
-                0xe39ca8
-            } else {
-                0xb6c7d9
-            },
-            false,
-        );
-    }
-    let warning = match (ready, state_now) {
-        (Err(why), _) => Some((refusal(why), 0xe39ca8)),
-        (Ok(()), economy::LotState::Saved) => Some((
-            if russian() {
-                format!(
-                    "Сохранённые данные ({}): лот мог быть продан или изменён.",
-                    ago(now.saturating_sub(l.seen))
-                )
-            } else {
-                format!(
-                    "Saved data ({}): the lot may be sold or changed.",
-                    ago(now.saturating_sub(l.seen))
-                )
-            },
-            0xf0d68a,
-        )),
-        _ => None,
-    };
-    if let Some((text, color)) = warning {
-        ui::text(
-            game,
-            batch,
-            &ui::clip(game, &text, mw - 24.0),
-            [mx + 12.0, by + 26.0 + lines.len() as f32 * 12.0],
-            color,
-            false,
-        );
-    }
-    let cancel = form.footer(0, false);
-    let ok = form.footer(1, false);
-    if !l.bid {
-        let ask = data::read(|_, prefs, _, _| prefs.flag("confirm_buy"));
-        let r = form.footer(0, true);
-        let r = [r[0], r[1], ok[0] + ok[2] - r[0], r[3]];
-        let label = format!(
-            "{}: {}",
-            t("Спрашивать перед покупкой", "Ask before buying"),
-            if ask {
-                t("вкл.", "on")
-            } else {
-                t("выкл.", "off")
-            }
-        );
-        ui::button(game, batch, r, &label, false, screen.mouse);
-        if style::contains(r, screen.mouse) {
-            s.control_tip = Some(
-                t(
-                    "Выкл.: щелчок по лоту сразу покупает его. Меняется и в Торговля → Основное.",
-                    "Off: clicking a lot buys it at once. Also under Trading → General.",
-                )
-                .into(),
-            );
-        }
-        s.hits.push((r, Hit::AskToggle));
-    }
-    ui::button(
-        game,
-        batch,
-        cancel,
-        if l.bid {
-            t("Понятно", "Got it")
-        } else {
-            t("Отмена [Esc]", "Cancel [Esc]")
-        },
-        false,
-        screen.mouse,
-    );
-    s.hits.push((cancel, Hit::Cancel));
-    if !l.bid && ready.is_ok() {
-        ui::button(game, batch, ok, t("Купить", "Buy"), false, screen.mouse);
-        s.hits.push((ok, Hit::Buy));
-    }
-}
-
 fn label(game: &Game<'_>, page: &scan::Page, b: &scan::Button) -> String {
     use scan::Role::*;
     match scan::role(page, b) {
@@ -1085,7 +977,7 @@ fn label(game: &Game<'_>, page: &scan::Page, b: &scan::Button) -> String {
             }
         }
         Listing => {
-            let facts = scan::listing_text(b).unwrap_or_default();
+            let facts = scan::listing_text_at(page, b).unwrap_or_default();
             let head = facts.split('·').next().unwrap_or("").trim();
             let count = head.split_whitespace().nth(1).unwrap_or("");
             let name = if !b.name.trim().is_empty() && !b.name.starts_with('#') {
@@ -1150,7 +1042,7 @@ fn detail(game: &Game<'_>, page: &scan::Page, b: &scan::Button) -> String {
             })
             .unwrap_or_default(),
         Listing => {
-            let text = scan::listing_text(b).unwrap_or_default();
+            let text = scan::listing_text_at(page, b).unwrap_or_default();
             let parts: Vec<_> = text.split('·').map(str::trim).collect();
             if parts.len() == 4 && !russian() {
                 format!("{} · {} · {}", parts[1], parts[2], parts[3])
@@ -1187,6 +1079,10 @@ fn detail(game: &Game<'_>, page: &scan::Page, b: &scan::Button) -> String {
             } else {
                 format!("{count} listings")
             }
+        }
+        // The current auction's Type/Category/Sort cycle: the chosen entry is marked "▶ ".
+        Category if let Some(chosen) = b.lore.iter().find_map(|l| l.trim().strip_prefix("▶ ")) => {
+            format!("▶ {chosen}")
         }
         _ => {
             let lore = b
@@ -1484,7 +1380,7 @@ fn fixed_listing(page: &scan::Page, b: &scan::Button) -> Option<economy::Listing
     if page.family != scan::Kind::Auction || scan::role(page, b) != scan::Role::Listing {
         return None;
     }
-    let listing = economy::listing(&scan::listing_text(b)?, &b.item, data::now(), 0)?;
+    let listing = economy::listing(&scan::listing_text_at(page, b)?, &b.item, data::now(), 0)?;
     (!listing.bid).then_some(listing)
 }
 pub(super) fn render(
@@ -1515,10 +1411,11 @@ pub(super) fn render(
         }
     }
     // A server confirmation page (Buy / Bid buttons) is shown as itself.
-    let confirming = page
-        .buttons
-        .iter()
-        .any(|b| matches!(scan::role(&page, b), Buy(_) | Bid));
+    let confirming = page.review_id.is_some()
+        || page
+            .buttons
+            .iter()
+            .any(|b| matches!(scan::role(&page, b), Buy(_) | Bid));
     if page.family == scan::Kind::Auction && !confirming && state(|s| s.session.shown()) {
         state(|s| {
             s.token = token.clone();
@@ -2326,13 +2223,10 @@ fn tooltip(
         if lines.is_empty()
             && let Some(l) = data::read(|book, _, _, _| book.listings.get(&id).cloned())
         {
-            let text = format!(
-                "{}\n{} · {}\n#{}",
-                lot_title(game, &l),
-                l.seller,
-                coins(l.cost),
-                l.id
-            );
+            let mut text = format!("{}\n{} · {}", lot_title(game, &l), l.seller, coins(l.cost));
+            if !scan::synthetic_lot(l.id) {
+                text.push_str(&format!("\n#{}", l.id));
+            }
             ui::tooltip(game, batch, &text, screen.mouse);
             return;
         }
@@ -2384,7 +2278,7 @@ pub(super) fn mouse(
             .find(|(r, _)| crate::game::claim_borders_ui_style::contains(*r, screen.mouse))
             .map(|(_, h)| h.clone());
         if button == 1
-            && s.buy.is_none()
+            && s.pending.is_none()
             && let Some(Hit::Lot(id)) = &hit
             && let Some(listing) = data::read(|book, _, _, _| book.listings.get(id).cloned())
         {
@@ -2416,29 +2310,56 @@ pub(super) fn mouse(
             return false;
         }
         s.focus = false;
+        if hit.is_some() {
+            s.seek = None;
+        }
         match hit {
             Some(Hit::Server(b)) => {
-                let p = Pending {
+                let role = scan::role(&page, &b);
+                let mut p = Pending {
                     token: token.clone(),
                     button: b.clone(),
                     at: data::now(),
+                    review_id: None,
                 };
-                let role = scan::role(&page, &b);
-                let own_lot = role == scan::Role::Listing
-                    && scan::listing_text(&b).is_some_and(|text| {
-                        let seller = text.split('·').nth(2).unwrap_or("").trim();
-                        data::read(|_, _, _, own| seller.eq_ignore_ascii_case(own))
-                    });
-                if role.navigation() || (role == scan::Role::Listing && !own_lot) {
+                if page.family == scan::Kind::Auction && role == scan::Role::Listing {
+                    if let Some(target) = scan::lot_location(&page, &b) {
+                        s.cancel_navigation();
+                        s.seek = Some(scan::ReviewSeek::new(target, token.clone(), p.at));
+                    } else {
+                        s.notice = t(
+                            "Лот не подтверждён · откройте окно сервера (F8)",
+                            "Unverified lot · use the server window (F8)",
+                        )
+                        .into();
+                    }
+                } else if role == scan::Role::Close {
+                    s.cancel_navigation();
+                    s.session.leave();
+                    s.close = true;
+                } else if role.navigation() {
                     s.nav = Some(match role {
                         scan::Role::Next => Nav::Forward(s.pager.0),
                         scan::Role::Previous => Nav::Backward,
                         _ => Nav::Other,
                     });
-                    s.action = Some(p)
+                    s.action = Some(p);
                 } else {
+                    if page.family == scan::Kind::Auction
+                        && matches!(role, scan::Role::Buy(_) | scan::Role::Bid)
+                    {
+                        let Some(id) = scan::verified_review_id(&page, &b) else {
+                            s.notice = t(
+                                "Покупка не подтверждена · откройте окно сервера (F8)",
+                                "Unverified purchase · use the server window (F8)",
+                            )
+                            .into();
+                            return false;
+                        };
+                        p.review_id = Some(id);
+                    }
                     s.modal_scroll = 0;
-                    s.pending = Some(p)
+                    s.pending = Some(p);
                 }
             }
             Some(Hit::Confirm) => {
@@ -2446,43 +2367,31 @@ pub(super) fn mouse(
                 s.action = s.pending.take();
             }
             Some(Hit::Cancel) => {
-                s.pending = None;
-                s.buy = None;
+                s.cancel_navigation();
             }
             Some(Hit::Lot(id)) => {
-                // Without the question a click buys at once, except lots taking bids, saved
-                // lots the current walk has not seen, and purchases the known balance cannot
-                // cover. It acts on the card as drawn, checked against the data now.
-                if let Some(shown) = s.shown.get(&id).cloned() {
-                    let now = data::now();
-                    let direct = data::read(|book, prefs, _, _| {
-                        book.direct_buy_allowed(
-                            &shown,
-                            prefs.flag("confirm_buy"),
-                            book.balance.map(|(v, _)| v),
-                            now,
-                        )
-                    });
-                    if direct {
-                        buy(s, shown);
-                    } else {
-                        s.buy = Some(shown);
-                        s.notice.clear();
-                    }
-                }
+                s.notice = if let Some(target) = s.shown.get(&id).cloned()
+                    && data::lot_location(id).as_ref() == Some(&target)
+                {
+                    s.cancel_navigation();
+                    s.seek = Some(scan::ReviewSeek::new(target, token.clone(), data::now()));
+                    t("Открываю лот…", "Opening the lot…").into()
+                } else {
+                    t(
+                        "Лот не подтверждён · обновите каталог",
+                        "Unverified lot · refresh the catalogue",
+                    )
+                    .into()
+                };
             }
-            Some(Hit::Buy) => {
-                if let Some(shown) = s.buy.take() {
-                    buy(s, shown);
-                }
+            Some(Hit::Command("")) => {
+                s.cancel_navigation();
+                s.session.leave();
+                s.close = true;
             }
-            Some(Hit::AskToggle) => {
-                s.ask_toggle = true;
-            }
-            Some(Hit::Command("")) => s.close = true,
             Some(Hit::Command(command)) => {
-                // My listings and Mail are server pages; the catalogue steps aside for them.
                 data::cancel_scan();
+                s.cancel_navigation();
                 s.session.leave();
                 s.command = Some(command.into());
             }
@@ -2517,9 +2426,6 @@ pub(super) fn mouse(
     if standard {
         toggle_view(game, page.family);
     }
-    if state(|s| std::mem::take(&mut s.ask_toggle)) {
-        data::configure(game, "confirm_buy", 1);
-    }
     true
 }
 pub(super) fn key(game: &Game<'_>, key: &str, canceled: &mut bool) -> bool {
@@ -2529,6 +2435,14 @@ pub(super) fn key(game: &Game<'_>, key: &str, canceled: &mut bool) -> bool {
             *canceled = true;
             return true;
         }
+    }
+    if key == "key.keyboard.escape"
+        || (key == "key.keyboard.e" && !state(|s| s.focus || s.watch_edit.is_some()))
+    {
+        state(|s| {
+            s.seek = None;
+            s.action = None;
+        });
     }
     if live(game).is_none() {
         return false;
@@ -2583,9 +2497,7 @@ pub(super) fn key(game: &Game<'_>, key: &str, canceled: &mut bool) -> bool {
         return true;
     }
     if key == "key.keyboard.escape" {
-        if state(|s| {
-            s.pending.take().is_some() || s.buy.take().is_some() || std::mem::take(&mut s.focus)
-        }) {
+        if state(|s| s.pending.take().is_some() || std::mem::take(&mut s.focus)) {
             *canceled = true;
             return true;
         }
@@ -2656,38 +2568,6 @@ pub(super) fn scroll(game: &Game<'_>, amount: f64, canceled: &mut bool) -> bool 
     });
     true
 }
-/// Sends `/ah buy <number>`: the server buys at once, with no window of its own. The lot must
-/// still be there, unexpired and unchanged from what the player saw.
-fn buy(s: &mut State, shown: economy::Listing) {
-    if let Err(why) = data::read(|book, _, _, _| book.buy_ready(&shown, data::now())) {
-        s.notice = refusal(why);
-        return;
-    }
-    let id = shown.id;
-    // A walk must not read the server's answer page as the end of the list.
-    data::cancel_scan();
-    s.command = Some(format!("ah buy {id}"));
-    data::forget_listing(id);
-    s.notice = if russian() {
-        format!("Отправлено /ah buy {id} · ответ сервера в чате")
-    } else {
-        format!("Sent /ah buy {id} · the server replies in chat")
-    };
-}
-fn refusal(why: economy::BuyRefusal) -> String {
-    match why {
-        economy::BuyRefusal::Gone => t(
-            "Лот пропал из каталога · обновите список",
-            "The lot is gone from the catalogue · refresh the list",
-        ),
-        economy::BuyRefusal::Expired => t("Лот истёк", "The lot has expired"),
-        economy::BuyRefusal::Changed => t(
-            "Лот изменился (цена или продавец) · выберите его заново",
-            "The lot changed (price or seller) · choose it again",
-        ),
-    }
-    .into()
-}
 fn catalog_step(s: &mut State, dir: i32) {
     s.catalog_page = if dir < 0 {
         s.catalog_page.saturating_sub(1)
@@ -2717,6 +2597,7 @@ fn step(s: &mut State, token: &str, dir: i32) {
             token: token.to_owned(),
             button,
             at: data::now(),
+            review_id: None,
         });
     }
 }

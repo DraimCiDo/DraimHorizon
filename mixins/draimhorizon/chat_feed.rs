@@ -203,10 +203,18 @@ fn auction_notice(line: &str) -> Option<AuctionNotice> {
             n.parse::<u32>().is_ok_and(|n| n > 0) && !item.trim().is_empty()
         })
     }
-    fn coins(s: &str) -> bool {
+    fn coins(s: &str) -> Option<super::claim_borders_economy::Coins> {
         s.strip_suffix(" coins")
             .and_then(super::claim_borders_economy::money)
-            .is_some()
+    }
+    fn sale_price(s: &str) -> Option<()> {
+        let s = s.strip_suffix('.')?;
+        let Some((price, split)) = s.split_once(" (") else {
+            return coins(s).map(|_| ());
+        };
+        let gross = coins(price)?;
+        let (fee, net) = split.strip_suffix(" net)")?.split_once(" fee, ")?;
+        (coins(fee)?.checked_add(coins(net)?)? == gross).then_some(())
     }
     if line.len() > 2048 {
         return None;
@@ -219,7 +227,7 @@ fn auction_notice(line: &str) -> Option<AuctionNotice> {
         let (each, hours) = rest.split_once(" each), ")?;
         return (listing_id(id)
             && goods(item)
-            && coins(price)
+            && coins(price).is_some()
             && super::claim_borders_economy::money(each).is_some()
             && hours.strip_suffix("h.").is_some_and(listing_id))
         .then_some(AuctionNotice::Listed);
@@ -230,7 +238,7 @@ fn auction_notice(line: &str) -> Option<AuctionNotice> {
             let (price, hours) = rest.split_once(", ends in ")?;
             return (listing_id(id)
                 && goods(item)
-                && coins(price)
+                && coins(price).is_some()
                 && hours.strip_suffix("h.").is_some_and(listing_id))
             .then_some(AuctionNotice::Listed);
         }
@@ -240,13 +248,66 @@ fn auction_notice(line: &str) -> Option<AuctionNotice> {
         return (listing_id(id)
             && goods(item)
             && player_name(buyer)
-            && price.strip_suffix('.').is_some_and(coins))
+            && sale_price(price).is_some())
         .then_some(AuctionNotice::Sold);
     }
     let (buyer, rest) = line.split_once(" bought your ")?;
     let (item, price) = rest.rsplit_once(" for ")?;
-    (player_name(buyer) && goods(item) && price.strip_suffix('.').is_some_and(coins))
+    (player_name(buyer) && goods(item) && sale_price(price).is_some())
         .then_some(AuctionNotice::Sold)
+}
+/// A server staff tag written before a player's name (`<[Admin] Name> hi`, `[Mod] Name joined the game`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Rank {
+    Mod,
+    Admin,
+}
+impl Rank {
+    const TAGS: [(&'static str, Self); 2] = [("[Mod] ", Self::Mod), ("[Admin] ", Self::Admin)];
+    pub fn label_in(self, language: Language) -> &'static str {
+        match self {
+            Self::Mod => language.text("Мод", "Mod"),
+            Self::Admin => language.text("Админ", "Admin"),
+        }
+    }
+    pub fn color(self) -> u32 {
+        match self {
+            Self::Mod => 0x6fb8ff,
+            Self::Admin => 0xff7a6b,
+        }
+    }
+}
+/// Splits a leading staff tag from a sender field; the rest is returned unchanged.
+fn ranked(value: &str) -> (Option<Rank>, &str) {
+    Rank::TAGS
+        .iter()
+        .find_map(|(tag, rank)| value.strip_prefix(tag).map(|rest| (Some(*rank), rest)))
+        .unwrap_or((None, value))
+}
+/// The rank of an already classified line, read only from the sender's own position: the start
+/// of a server line, inside the `<…>` of a chat line, or after "You whisper to ".
+fn sender_rank(line: &str, kind: Kind, name: &str) -> Option<Rank> {
+    if name.is_empty() {
+        return None;
+    }
+    let line = line.trim();
+    let field = match kind {
+        Kind::Message => line
+            .strip_prefix('<')
+            .and_then(|t| t.split_once('>'))
+            .or_else(|| line.strip_prefix('(').and_then(|t| t.split_once(')')))
+            .map(|(field, _)| field)
+            .or_else(|| line.strip_prefix("* ")),
+        Kind::Whisper(Whisper::Outgoing) => line
+            .strip_prefix("You whisper to ")
+            .and_then(|t| t.split_once(": "))
+            .map(|(field, _)| field),
+        _ => Some(line),
+    }?;
+    match ranked(field) {
+        (Some(rank), rest) if rest == name || rest.starts_with(&format!("{name} ")) => Some(rank),
+        _ => None,
+    }
 }
 fn party_channel(line: &str) -> Channel {
     if line.starts_with("[Party] ") || line.starts_with("[Пати] ") {
@@ -276,6 +337,8 @@ pub struct Entry {
     pub kind: Kind,
     pub channel: Channel,
     pub name: String,
+    /// A staff tag the server wrote before `name`, which itself stays the bare player name.
+    pub rank: Option<Rank>,
     pub original: String,
     pub source_language: Option<String>,
     pub translated: Option<String>,
@@ -289,6 +352,27 @@ pub struct Entry {
     raw: String,
 }
 impl Entry {
+    /// The sender as shown: the staff badge word, then the bare name. Painting finds the badge by
+    /// this same prefix, so wrapping already reserves its width.
+    pub fn sender(&self, language: Language) -> String {
+        match self.rank {
+            Some(rank) if !self.name.is_empty() => {
+                format!("{} {}", rank.label_in(language), self.name)
+            }
+            _ => self.name.clone(),
+        }
+    }
+    /// `value` cut around the first staff badge word written by `sender` in either UI language.
+    pub fn split_badge<'a>(&self, value: &'a str) -> Option<(&'a str, &'static str, &'a str)> {
+        let rank = self.rank.filter(|_| !self.name.is_empty())?;
+        [Language::English, Language::Russian]
+            .into_iter()
+            .find_map(|language| {
+                let badge = rank.label_in(language);
+                let at = value.find(&format!("{badge} {}", self.name))?;
+                Some((&value[..at], badge, &value[at + badge.len()..]))
+            })
+    }
     /// Layout and painting must use the same localized prefix, including the original badge.
     pub fn chat_prefix(&self, label: &str, language: Language) -> String {
         let badge = if self.show_original {
@@ -328,7 +412,7 @@ pub fn presence_summary(
 ) -> String {
     use super::claim_borders_chat_preferences::PresenceStyle;
     if style == PresenceStyle::Icons && entry.joined.is_some() {
-        return entry.name.clone();
+        return entry.sender(language);
     }
     let body = match entry.joined {
         Some(false) => language.text("Отключился", "Left the server"),
@@ -338,7 +422,7 @@ pub fn presence_summary(
         Some(true) => language.text("Подключился", "Joined the server"),
         None => &entry.original,
     };
-    format!("{} · {body}", entry.name)
+    format!("{} · {body}", entry.sender(language))
 }
 /// A compact event keeps its full original in Entry for the hover card.
 pub fn event_summary(entry: &Entry, translated: bool, language: Language) -> String {
@@ -347,7 +431,7 @@ pub fn event_summary(entry: &Entry, translated: bool, language: Language) -> Str
         return format!("{} · {body}", notice.label_in(language));
     }
     if entry.kind != Kind::Death {
-        return format!("{} · {}", entry.name, body);
+        return format!("{} · {}", entry.sender(language), body);
     }
     let lower = body.to_lowercase();
     for prefix in [
@@ -367,7 +451,7 @@ pub fn event_summary(entry: &Entry, translated: bool, language: Language) -> Str
                 .next()
                 .unwrap_or("");
             if !who.is_empty() {
-                return format!("{} ← {}", entry.name, who);
+                return format!("{} ← {}", entry.sender(language), who);
             }
         }
     }
@@ -396,7 +480,7 @@ pub fn event_summary(entry: &Entry, translated: bool, language: Language) -> Str
     } else {
         language.text("Погиб", "Died")
     };
-    format!("{} · {reason}", entry.name)
+    format!("{} · {reason}", entry.sender(language))
 }
 pub fn single_line(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> String {
     let plain = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -485,6 +569,7 @@ fn whisper_event(
         }
         _ => return None,
     };
+    let name = ranked(&name).1.to_owned();
     (whisper_name(&name) && !body.trim().is_empty()).then(|| {
         (
             Kind::Whisper(direction),
@@ -496,7 +581,7 @@ fn whisper_event(
 }
 pub fn classify(line: &str) -> (Kind, String, String, Option<bool>) {
     let line = line.trim();
-    if let Some((name, tail)) = line.split_once(' ')
+    if let Some((name, tail)) = ranked(line).1.split_once(' ')
         && player_name(name)
     {
         if [
@@ -600,12 +685,12 @@ pub fn classify(line: &str) -> (Kind, String, String, Option<bool>) {
     }
     for (open, close) in [('<', '>'), ('(', ')')] {
         if let Some(tail) = line.strip_prefix(open)
-            && let Some((name, body)) = tail.split_once(close)
-            && player_name(name)
+            && let Some((field, body)) = tail.split_once(close)
+            && player_name(ranked(field).1)
         {
             return (
                 Kind::Message,
-                name.into(),
+                ranked(field).1.into(),
                 // Only an adjacent ": " belongs to the name separator.
                 // Colons after the separator's whitespace are message content.
                 body.strip_prefix(": ").unwrap_or(body).trim_start().into(),
@@ -614,7 +699,7 @@ pub fn classify(line: &str) -> (Kind, String, String, Option<bool>) {
         }
     }
     if let Some(tail) = line.strip_prefix("* ")
-        && let Some((name, body)) = tail.split_once(' ')
+        && let Some((name, body)) = ranked(tail).1.split_once(' ')
         && player_name(name)
     {
         return (Kind::Message, name.into(), format!("* {body}"), None);
@@ -658,7 +743,8 @@ fn semantic_event(value: &Value, line: &str) -> Option<(Kind, String, String, Op
         if key.starts_with("chat.type.") {
             return None;
         }
-        let name = component_plain(&value["with"][0]);
+        let raw = component_plain(&value["with"][0]);
+        let name = ranked(&raw).1.to_owned();
         if player_name(&name) {
             if key == "multiplayer.player.joined" || key == "multiplayer.player.joined.renamed" {
                 return Some((Kind::Presence, name, "Подключился".into(), Some(true)));
@@ -667,7 +753,7 @@ fn semantic_event(value: &Value, line: &str) -> Option<(Kind, String, String, Op
                 return Some((Kind::Presence, name, "Отключился".into(), Some(false)));
             }
             if key.starts_with("death.") {
-                let body = line.strip_prefix(&name).unwrap_or(line).trim().to_owned();
+                let body = line.strip_prefix(&raw).unwrap_or(line).trim().to_owned();
                 return Some((Kind::Death, name, body, None));
             }
         }
@@ -782,6 +868,7 @@ impl Feed {
         self.touch();
         let bounded: String = line.chars().take(2048).collect();
         let (kind, name, body, joined) = event.unwrap_or_else(|| classify(&bounded));
+        let rank = sender_rank(&bounded, kind, &name);
         let channel = if matches!(kind, Kind::Whisper(_)) {
             Channel::Whisper
         } else {
@@ -797,6 +884,7 @@ impl Feed {
                 .rev()
                 .find(|e| !e.archived && e.kind == kind && e.name == name)
             && old.joined == joined
+            && old.rank == rank
             && now.saturating_sub(old.at) < 5000
         {
             if body == "Впервые на сервере" {
@@ -824,6 +912,7 @@ impl Feed {
                         && e.auction == auction
                         && e.channel == channel
                         && e.name == name
+                        && e.rank == rank
                         && e.comparison == comparison
                         && now >= e.at
                         && now - e.at <= u64::from(preferences.repeat_window) * 1000
@@ -845,6 +934,7 @@ impl Feed {
             auction,
             kind,
             channel,
+            rank,
             name,
             source_language: kind
                 .is_chat()
@@ -959,6 +1049,7 @@ impl Feed {
                 Some(row["joined"].as_bool().ok_or("Invalid presence")?)
             };
             let raw = string("raw", 2048)?;
+            let name = string("name", 256)?;
             next = next.checked_add(1).ok_or("Chat ID overflow")?;
             restored.push_back(Entry {
                 id: next,
@@ -966,7 +1057,8 @@ impl Feed {
                 auction,
                 kind,
                 channel,
-                name: string("name", 256)?,
+                rank: sender_rank(&raw, kind, &name),
+                name,
                 source_language: if kind.is_chat() {
                     row["source_language"]
                         .as_str()
@@ -1487,6 +1579,22 @@ mod tests {
                 "Auction #1 (3 emerald) sold to Steve for 400 coins.",
                 AuctionNotice::Sold,
             ),
+            (
+                "Azael_Nya bought your 8 firework rocket for 12 coins.",
+                AuctionNotice::Sold,
+            ),
+            (
+                "Azael_Nya bought your 1 enchanted book for 800 coins (24 coins fee, 776 coins net).",
+                AuctionNotice::Sold,
+            ),
+            (
+                "Auction #1 (3 emerald) sold to Steve for 400 coins (12 coins fee, 388 coins net).",
+                AuctionNotice::Sold,
+            ),
+            (
+                "Steve bought your 1 book for 1,000.01 coins (24.01 coins fee, 976 coins net).",
+                AuctionNotice::Sold,
+            ),
         ];
         let mut f = Feed::default();
         for (line, kind) in samples {
@@ -1505,9 +1613,133 @@ mod tests {
             "Auction #x (3 emerald) sold to Steve for 400 coins.",
             "Bought 3 emerald from Steve for 400 coins.",
             "Auction #1 (3 emerald) sold to Steve for 400 coins. extra",
+            "Steve bought your 1 book for 800 coins (24 coins fee, 776 coins net)",
+            "Steve bought your 1 book for 800 coins (24 coins fee).",
+            "Steve bought your 1 book for 800 coins (lol coins fee, 776 coins net).",
+            "Steve bought your 1 book for 800 coins (24 coins fee, 775.99 coins net).",
+            "Auction #1 (3 emerald) sold to Steve for 400 coins (12 coins fee, 388.01 coins net).",
+            "Steve bought your 1 book for 0 coins (1,000,000,000,000 coins fee, 1,000,000,000,000 coins net).",
+            "Steve bought your 1 book for 800 coins (24 coins fee,\n776 coins net).",
+            "Steve bought your 1 book for 800 coins (24 coins fee, 776 coins net). extra",
         ] {
             assert_eq!(auction_notice(line), None, "{line}");
         }
+    }
+    #[test]
+    fn staff_tags_become_a_badge_on_the_bare_name() {
+        let p = Preferences {
+            repeats: RepeatMode::Off,
+            ..Preferences::default()
+        };
+        let mut f = Feed::default();
+        let cases = [
+            (
+                "<[Admin] rdbt> yeah the end is enabled",
+                Kind::Message,
+                "rdbt",
+                Rank::Admin,
+            ),
+            ("<[Mod] Steve> its ok", Kind::Message, "Steve", Rank::Mod),
+            (
+                "[Admin] rdbt joined the game",
+                Kind::Presence,
+                "rdbt",
+                Rank::Admin,
+            ),
+            (
+                "[Mod] Steve left the game",
+                Kind::Presence,
+                "Steve",
+                Rank::Mod,
+            ),
+            (
+                "[Mod] Steve was shot by Skeleton",
+                Kind::Death,
+                "Steve",
+                Rank::Mod,
+            ),
+            (
+                "[Mod] Steve fell from a high place",
+                Kind::Death,
+                "Steve",
+                Rank::Mod,
+            ),
+        ];
+        for (line, kind, name, rank) in cases {
+            f.push_with(line, 0, p);
+            let e = f.entries.back().unwrap();
+            assert_eq!(
+                (e.kind, e.name.as_str(), e.rank),
+                (kind, name, Some(rank)),
+                "{line}"
+            );
+        }
+        assert_eq!(classify("<[Admin] rdbt> hi").2, "hi");
+        let whisper = "[Admin] rdbt whispers to you: Chat validation error";
+        f.push_component(whisper, &serde_json::json!({"text": whisper}), 0, p);
+        let e = f.entries.back().unwrap();
+        assert_eq!(e.kind, Kind::Whisper(Whisper::Incoming));
+        assert_eq!((e.name.as_str(), e.rank), ("rdbt", Some(Rank::Admin)));
+        assert_eq!(f.last_whisper_sender.as_deref(), Some("rdbt"));
+        let out = "You whisper to [Mod] Steve: hello";
+        f.push_component(out, &serde_json::json!({"text": out}), 0, p);
+        let e = f.entries.back().unwrap();
+        assert_eq!(
+            (e.kind, e.name.as_str()),
+            (Kind::Whisper(Whisper::Outgoing), "Steve")
+        );
+        assert_eq!(e.rank, Some(Rank::Mod));
+        // A player cannot give themselves a badge by typing a tag into their message.
+        for line in [
+            "<Steve> [Admin] Alex joined the game",
+            "<Steve> [Admin] hi",
+            "<[Owner] Steve> hi",
+        ] {
+            f.push_with(line, 0, p);
+            assert_eq!(f.entries.back().unwrap().rank, None, "{line}");
+        }
+        assert_eq!(classify("<Steve> [Admin] Alex joined the game").1, "Steve");
+        assert_eq!(classify("<[Owner] Steve> hi").0, Kind::System);
+    }
+    #[test]
+    fn repeat_grouping_does_not_transfer_staff_rank_between_messages() {
+        let mut f = Feed::default();
+        let preferences = Preferences {
+            repeats: RepeatMode::Consecutive,
+            ..Preferences::default()
+        };
+        f.push_with("<Alex> hello", 0, preferences);
+        f.push_with("<[Admin] Alex> hello", 1, preferences);
+        f.push_with("<[Admin] Alex> hello", 2, preferences);
+        assert_eq!(f.entries.len(), 2);
+        assert_eq!((f.entries[0].rank, f.entries[0].repetitions), (None, 1));
+        assert_eq!(
+            (f.entries[1].rank, f.entries[1].repetitions),
+            (Some(Rank::Admin), 2)
+        );
+    }
+    #[test]
+    fn staff_badge_is_part_of_the_measured_label() {
+        let mut f = Feed::default();
+        f.push("<[Admin] rdbt> welcome", 0);
+        let e = f.entries.back().unwrap().clone();
+        assert_eq!(e.sender(Language::English), "Admin rdbt");
+        assert_eq!(e.sender(Language::Russian), "Админ rdbt");
+        let prefix = e.chat_prefix(&e.sender(Language::Russian), Language::English);
+        assert_eq!(e.split_badge(&prefix), Some(("", "Админ", " rdbt: ")));
+        let summary = event_summary(&e, false, Language::English);
+        assert!(summary.starts_with("Admin rdbt"), "{summary}");
+        f.push("[Mod] Steve left the game", 1);
+        let e = f.entries.back().unwrap();
+        assert_eq!(
+            presence_summary(
+                e,
+                super::super::claim_borders_chat_preferences::PresenceStyle::default(),
+                Language::English
+            ),
+            "Mod Steve"
+        );
+        assert_eq!(e.split_badge("Steve · Left"), None);
     }
     #[test]
     fn chat_flood_preserves_recent_auction_receipts_with_bounded_history() {

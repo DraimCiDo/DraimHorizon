@@ -3,7 +3,7 @@
 // The cache is keyed by the structural inputs of the layout (not by a hash alone): a hash only
 // selects a bucket and the stored inputs are compared before rows are reused.
 use super::{
-    claim_borders_chat_feed::{self as model, AuctionNotice, Entry, Kind},
+    claim_borders_chat_feed::{self as model, AuctionNotice, Entry, Kind, Rank},
     claim_borders_chat_preferences::PresenceStyle,
 };
 use claim_borders_relay_client::translation::Language;
@@ -58,6 +58,7 @@ struct Key {
     ui_ru: bool,
     width: u32,
     auction: Option<AuctionNotice>,
+    rank: Option<Rank>,
     name: String,
     original: String,
     translated: Option<String>,
@@ -75,6 +76,7 @@ pub struct Inputs<'a> {
     ui_ru: bool,
     width: u32,
     auction: Option<AuctionNotice>,
+    rank: Option<Rank>,
     name: &'a str,
     original: &'a str,
     translated: Option<&'a str>,
@@ -123,6 +125,7 @@ impl<'a> Inputs<'a> {
             ui_ru: ctx.ui_language == Language::Russian,
             width: width.to_bits(),
             auction: e.auction,
+            rank: e.rank,
             name: &e.name,
             original: &e.original,
             translated,
@@ -143,6 +146,7 @@ impl<'a> Inputs<'a> {
             self.ui_ru,
             self.width,
             auction,
+            self.rank,
         )
             .hash(&mut h);
         self.content.hash(&mut h);
@@ -159,6 +163,7 @@ impl<'a> Inputs<'a> {
             && self.ui_ru == key.ui_ru
             && self.width == key.width
             && self.auction == key.auction
+            && self.rank == key.rank
             && self.name == key.name
             && self.original == key.original
             && self.translated == key.translated.as_deref()
@@ -175,6 +180,7 @@ impl<'a> Inputs<'a> {
             ui_ru: self.ui_ru,
             width: self.width,
             auction: self.auction,
+            rank: self.rank,
             name: self.name.to_owned(),
             original: self.original.to_owned(),
             translated: self.translated.map(str::to_owned),
@@ -316,7 +322,12 @@ pub fn label(entry: &Entry, ui_language: Language) -> Cow<'_, str> {
     if let Some(notice) = entry.auction {
         notice.label_in(ui_language).into()
     } else if let Kind::Whisper(direction) = entry.kind {
-        format!("{} {}", direction.label_in(ui_language), entry.name).into()
+        format!(
+            "{} {}",
+            direction.label_in(ui_language),
+            entry.sender(ui_language)
+        )
+        .into()
     } else if let Kind::Notice(notice) = entry.kind {
         notice.label(ui_language).into()
     } else if entry.kind == Kind::TeamMessage {
@@ -328,6 +339,8 @@ pub fn label(entry: &Entry, ui_language: Language) -> Cow<'_, str> {
         .into()
     } else if entry.name.is_empty() {
         ui_language.text("Система", "System").into()
+    } else if entry.rank.is_some() {
+        entry.sender(ui_language).into()
     } else {
         entry.name.as_str().into()
     }
@@ -472,6 +485,50 @@ mod tests {
         let cut_rows = cut(&body, 1, 120.0, narrow);
         assert_eq!(cut_rows.len(), 1);
         assert!(cut_rows[0].ends_with('…') && narrow(&cut_rows[0]) <= 120.0);
+    }
+
+    #[test]
+    fn merged_labels_keep_notices_team_and_staff_whispers_distinct() {
+        let f = feed();
+        let mut entry = f.entries[0].clone();
+        entry.rank = Some(Rank::Mod);
+        entry.kind = Kind::Whisper(model::Whisper::Incoming);
+        for language in [Language::English, Language::Russian] {
+            let expected = format!(
+                "{} {} Alex",
+                model::Whisper::Incoming.label_in(language),
+                Rank::Mod.label_in(language)
+            );
+            assert_eq!(label(&entry, language), expected);
+        }
+        entry.rank = None;
+        entry.kind = Kind::TeamMessage;
+        assert_eq!(
+            label(&entry, Language::English),
+            format!("{} · Alex", model::Channel::Team.label(Language::English))
+        );
+        entry.kind = Kind::Notice(model::Notice::Claims);
+        assert_eq!(
+            label(&entry, Language::Russian),
+            model::Notice::Claims.label(Language::Russian)
+        );
+    }
+
+    #[test]
+    fn rows_are_not_shared_between_staff_ranks() {
+        let f = feed();
+        let bare = f.entries[0].clone();
+        let mut staff = bare.clone();
+        let (mut cache, builds) = (Cache::default(), Cell::new(0));
+        let ordinary = rows(&mut cache, &bare, &ctx(), FONT, 400.0, &narrow, &builds);
+        staff.rank = Some(Rank::Mod);
+        let moderator = rows(&mut cache, &staff, &ctx(), FONT, 400.0, &narrow, &builds);
+        staff.rank = Some(Rank::Admin);
+        let admin = rows(&mut cache, &staff, &ctx(), FONT, 400.0, &narrow, &builds);
+        assert!(ordinary[0].starts_with("Alex: "));
+        assert!(moderator[0].starts_with("Mod Alex: "));
+        assert!(admin[0].starts_with("Admin Alex: "));
+        assert_eq!(builds.get(), 3);
     }
 
     #[test]
