@@ -13,7 +13,10 @@ use crate::{
 use mod_api::{ClientHost, DrawContext, HudMode, Identifier};
 use std::{
     collections::BTreeMap,
-    sync::Mutex,
+    fs,
+    io::{self, Read, Write},
+    path::Path,
+    sync::{Mutex, atomic::{AtomicU64, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -113,16 +116,77 @@ pub fn grid_step() -> u8 {
     state(|s| s.preferences.grid_step)
 }
 
+fn read_preferences(path: &Path) -> io::Result<model::Preferences> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(model::Preferences::default()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || metadata.len() > 4096 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid map preferences file"));
+    }
+    let mut raw = String::new();
+    fs::File::open(path)?.take(4097).read_to_string(&mut raw)?;
+    if raw.len() > 4096 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Map preferences are too large"));
+    }
+    model::Preferences::decode(raw.trim()).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreferencesError { Changed, Unreadable, Save }
+
+fn persist_preferences(
+    path: &Path,
+    expected: model::Preferences,
+    next: model::Preferences,
+) -> Result<(), PreferencesError> {
+    if read_preferences(path).map_err(|_| PreferencesError::Unreadable)? != expected {
+        return Err(PreferencesError::Changed);
+    }
+    let parent = path.parent().ok_or(PreferencesError::Save)?;
+    fs::create_dir_all(parent).map_err(|_| PreferencesError::Save)?;
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let pending = parent.join(format!(
+        ".claim_map.{}.{}.tmp", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed),
+    ));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&pending)
+        .map_err(|_| PreferencesError::Save)?;
+    let result = (|| {
+        file.write_all(next.encode().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&pending, path)
+    })();
+    if result.is_err() { let _ = fs::remove_file(pending); }
+    result.map_err(|_| PreferencesError::Save)
+}
+
+pub(crate) fn save_preferences(
+    host: &dyn ClientHost,
+    expected: model::Preferences,
+    next: model::Preferences,
+) -> Result<(), PreferencesError> {
+    let next = next.normalized();
+    let result = persist_preferences(&data_dir(host).join("claim_map"), expected, next);
+    state(|s| {
+        if result.is_ok() {
+            s.preferences = next;
+            s.preferences_at = Some(Instant::now());
+        } else {
+            s.preferences_at = None;
+        }
+    });
+    result
+}
+
 pub(crate) fn preferences(host: &dyn ClientHost) -> model::Preferences {
     let due = state(|s| {
         s.preferences_at
             .is_none_or(|at| at.elapsed() >= PREFERENCES_EVERY)
     });
     if due {
-        let preferences = std::fs::read_to_string(data_dir(host).join("claim_map"))
-            .ok()
-            .and_then(|raw| model::Preferences::decode(raw.trim()).ok())
-            .unwrap_or_default();
+        let preferences = read_preferences(&data_dir(host).join("claim_map")).unwrap_or_default();
         state(|s| {
             s.preferences = preferences;
             s.preferences_at = Some(Instant::now());
@@ -148,9 +212,14 @@ pub(crate) fn palette(host: &dyn ClientHost) -> Vec<u32> {
 }
 
 /// What the map shows besides terrain, as the native snapshot builds it: the player's own claims,
-/// online friends' shared claims, the player's waypoints and friends' last positions. Claim
-/// memory and observations have no public adapter yet, so neither is included.
-fn source(position: [f64; 3], dimension: &str, yaw: f32) -> model::Snapshot {
+/// online friends' shared claims, the player's waypoints and friends' last positions, plus
+/// locally observed claims that do not override known claims.
+fn source(
+    position: [f64; 3],
+    dimension: &str,
+    yaw: f32,
+    observations: Vec<model::Cell>,
+) -> model::Snapshot {
     let own = crate::runtime::with_state(|s| s.shared_claims());
     let known = own.is_some();
     let you = crate::public_chat::state(|s| s.settings.language).text("Вы", "You");
@@ -222,6 +291,16 @@ fn source(position: [f64; 3], dimension: &str, yaw: f32) -> model::Snapshot {
                     color: c.visual.friend_color,
                 });
             }
+        }
+        if !observations.is_empty() {
+            let known_chunks: std::collections::BTreeSet<_> = cells
+                .iter()
+                .filter(|cell| cell.dimension == dimension)
+                .map(|cell| (cell.x, cell.z))
+                .collect();
+            cells.extend(observations.into_iter().filter(|cell| {
+                cell.dimension == dimension && !known_chunks.contains(&(cell.x, cell.z))
+            }));
         }
         model::Snapshot {
             scope: c.scope.clone(),
@@ -326,6 +405,10 @@ pub fn tick(host: &mut dyn ClientHost) {
     };
     let expected_owner = scope.clone();
     let expected_dimension = dimension.clone();
+    let observation_scope = p
+        .friends
+        .then(|| crate::public_claim_observations::session(&*host))
+        .flatten();
     let head = (position[1] + 1.62).floor() as i32;
     let covered = covered_above(&*host, level, &dimension, position, head);
     let layer = p
@@ -408,7 +491,12 @@ pub fn tick(host: &mut dyn ClientHost) {
             p.shading,
         );
         // Claims are painted into the image, as natively.
-        let source = source(position, &dimension_now, yaw);
+        let observations = crate::public_claim_observations::nearby(
+            observation_scope.as_ref(),
+            center,
+            radius + 2,
+        );
+        let source = source(position, &dimension_now, yaw, observations);
         model::paint_aspect(&mut pixels, SIZE, view, &dimension_now, &source, p, 1.0);
         let mut marks: Vec<_> = source
             .marks
@@ -836,6 +924,27 @@ fn paint_marks(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn map_preferences_save_checks_the_previous_value_and_preserves_bad_files() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("draim-map-prefs-{}-{nonce}", std::process::id()));
+        let path = dir.join("claim_map");
+        let before = model::Preferences::default();
+        let saved = model::Preferences { coordinates: !before.coordinates, ..before };
+        let stale_write = model::Preferences { grid: !before.grid, ..before };
+        assert_eq!(persist_preferences(&path, before, saved), Ok(()));
+        assert_eq!(read_preferences(&path).unwrap(), saved);
+        assert_eq!(persist_preferences(&path, before, stale_write), Err(PreferencesError::Changed));
+        assert_eq!(read_preferences(&path).unwrap(), saved);
+
+        for bad in ["{broken".to_owned(), "{\"schema\":2}".to_owned(), "x".repeat(4097)] {
+            fs::write(&path, &bad).unwrap();
+            assert_eq!(persist_preferences(&path, saved, stale_write), Err(PreferencesError::Unreadable));
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     use super::*;
     use crate::gui_canvas::{Measure, Op};
 

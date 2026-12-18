@@ -18,6 +18,7 @@ struct Mod {
 
 impl Mod {
     fn connection_boundary(&self) {
+        public_schematic_keys::reset();
         public_claims::leave();
         native_session::clear();
         self.session.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -125,6 +126,7 @@ impl Hooks for Mod {
     fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut mod_api::SubmitCustomGeometryEvent<'_>) {
         public_claim_borders::submit(host, event.draw);
         public_ore::submit(host, event.draw);
+        public_schematic_anchor::submit(host, event.view, event.draw);
     }
 
     fn client_packet(&self, host: &mut dyn ClientHost, event: &mut mod_api::ClientPacketEvent<'_>) {

@@ -1,5 +1,11 @@
 # История версий
 
+## 1.6.0
+
+- Restore the Map and claims tab in Sunrise's J menu for available map preferences and optional 3D claim borders.
+- On Sunrise, add confirmed replies to manually typed SMP `/claim info` to the current session's minimap observations. These observations do not change claims or persist across sessions.
+- On Sunrise, show an orientation marker at the selected visible schematic placement's origin in nearby loaded terrain. The marker does not render or place schematic blocks.
+
 ## 1.5.0
 
 - On Sunrise, right-click a visible waypoint on the explored map to open the existing editor. Overlapping markers must be separated by zooming before they can be selected.

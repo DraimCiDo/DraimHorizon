@@ -1,5 +1,6 @@
 //! Public J menu. Friend actions keep the displayed account/server, UUID and peer key.
 use crate::{
+    claim_map,
     client_host::RemoteSession,
     client_state,
     language::Language,
@@ -7,6 +8,7 @@ use crate::{
     relay_dispatch,
     ui_canvas::Ui,
     ui_style as style,
+    visualization,
 };
 use mod_api::{ClientHost, DrawContext, ScreenView};
 use std::{io::{Read, Write}, sync::Mutex, time::Instant};
@@ -20,10 +22,10 @@ struct Stamp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tab { Friends, Requests, Find, Network, Chat, Helpers, Waypoints, Settings, Experiments, Teams }
+enum Tab { Friends, Requests, Find, Network, Chat, Helpers, Waypoints, MapClaims, Settings, Experiments, Teams }
 
 impl Tab {
-    const ALL: [Self; 9] = [Self::Friends, Self::Requests, Self::Find, Self::Network, Self::Chat, Self::Helpers, Self::Waypoints, Self::Experiments, Self::Teams];
+    const ALL: [Self; 10] = [Self::Friends, Self::Requests, Self::Find, Self::Network, Self::Chat, Self::Helpers, Self::Waypoints, Self::MapClaims, Self::Experiments, Self::Teams];
     fn label(self, l: Language) -> &'static str {
         match self {
             Self::Friends => l.text("Друзья", "Friends"),
@@ -33,6 +35,7 @@ impl Tab {
             Self::Chat => l.text("Чат", "Chat"),
             Self::Helpers => l.text("Помощники", "Helpers"),
             Self::Waypoints => l.text("Точки", "Points"),
+            Self::MapClaims => l.text("Карта и приваты", "Map and claims"),
             Self::Settings => l.text("Настройки", "Settings"),
             Self::Experiments => l.text("Эксперименты", "Experiments"),
             Self::Teams => l.text("Команды SMP", "SMP Teams"),
@@ -74,6 +77,7 @@ enum Action {
     CreateWaypoint(Stamp, u64), DeleteWaypoint(BoundWaypoint), ConfirmWaypoint(BoundWaypoint),
     EditWaypoint(BoundWaypoint),
     Ore(crate::experimental::Preferences),
+    Map(MapChange),
     Click(crate::public_click::Choice, crate::public_click::Change),
 }
 
@@ -106,6 +110,7 @@ struct Snapshot {
     waypoint_epoch: Option<u64>,
     ore: Option<crate::experimental::Preferences>,
     ore_status: String,
+    map: Option<MapSnapshot>,
 }
 
 struct Menu {
@@ -243,6 +248,17 @@ fn snapshot(host: &dyn ClientHost, tab: Tab) -> Snapshot {
     let waypoint_epoch = host.local_player().map(|p| p.entity().epoch().get());
     let ore = crate::public_ore::settings();
     let ore_status = crate::public_ore::status(language);
+    let map = if tab == Tab::MapClaims {
+        map_owner(host).map(|owner| {
+            let prefs = crate::public_minimap::preferences(host);
+            let enabled = crate::runtime::with_state(|state| state.enabled);
+            let visual = owner.remote.as_ref().and_then(|remote| client_state::state(|c| {
+                (remote.scope == c.scope && remote.started == c.started && c.visual_writable)
+                    .then(|| c.visual.clone())
+            }));
+            MapSnapshot { owner, prefs, enabled, visual }
+        })
+    } else { None };
     client_state::state(|c| {
         let current = expected.as_ref().is_some_and(|s| s.scope == c.scope && s.started == c.started);
         let mut rows = Vec::new();
@@ -303,7 +319,7 @@ fn snapshot(host: &dyn ClientHost, tab: Tab) -> Snapshot {
             own_code: if current { c.own_code.clone() } else { String::new() },
             connected: current && c.connected, auto: c.auto_relay, storage: current && c.party.is_some() && c.pins.is_some(),
             waypoints: current.then(|| c.waypoints.as_ref().map(|store| store.all(&c.scope).into_iter().cloned().collect())).flatten(),
-            settings, complete_roster, helpers, click, waypoint_epoch, ore, ore_status }
+            settings, complete_roster, helpers, click, waypoint_epoch, ore, ore_status, map }
     })
 }
 
@@ -362,7 +378,7 @@ fn paint(m: &mut Menu, s: &Snapshot, ui: &mut Ui<'_>, mouse: [f32; 2]) {
     let (left, inner, mut top) = if w >= 424.0 && height >= 252.0 {
         ui.rounded([x + 6.0, 34.0, 128.0, height - 48.0], 5.0, 0xff000000 | style::SURFACE);
         use style::Icon;
-        let icons = [Icon::People, Icon::Clock, Icon::Search, Icon::Signal, Icon::Chat, Icon::Shield, Icon::Pin, Icon::Gauge, Icon::People];
+        let icons = [Icon::People, Icon::Clock, Icon::Search, Icon::Signal, Icon::Chat, Icon::Shield, Icon::Pin, Icon::Map, Icon::Gauge, Icon::People];
         let step = ((height - 55.0) / Tab::ALL.len() as f32).min(24.0);
         for (i, (tab, icon)) in Tab::ALL.into_iter().zip(icons).enumerate() {
             let y = 40.0 + i as f32 * step;
@@ -495,6 +511,8 @@ fn paint(m: &mut Menu, s: &Snapshot, ui: &mut Ui<'_>, mouse: [f32; 2]) {
         button(ui, &mut m.hits, [left, top, inner, 20.0], l.text("Повторить подключение", "Retry connection"), false, mouse, s.stamp.as_ref().map(|_| Action::Relay(true)));
         button(ui, &mut m.hits, [left, top + 24.0, inner, 20.0], l.text("Отключить relay", "Disconnect relay"), false, mouse, s.stamp.as_ref().map(|_| Action::Relay(false)));
         button(ui, &mut m.hits, [left, top + 48.0, inner, 20.0], &format!("{}: {}", l.text("Автоподключение", "Auto-connect"), on_off(l, s.auto)), s.auto, mouse, Some(Action::Auto(!s.auto)));
+    } else if m.tab == Tab::MapClaims {
+        map_panel(m, s.map.as_ref(), ui, [left, top, inner, footer], l, mouse);
     } else if m.tab == Tab::Experiments {
         let Some(p) = s.ore else {
             ui.text(&ui.clip(l.text("Загрузка настроек…", "Loading settings…"), inner), [left, top], style::MUTED, 1.0);
@@ -564,6 +582,157 @@ fn paint(m: &mut Menu, s: &Snapshot, ui: &mut Ui<'_>, mouse: [f32; 2]) {
     }
     if !m.feedback.is_empty() {
         ui.tooltip(&m.feedback, [left, height - 54.0]);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MapOwner {
+    account: u128,
+    epoch: u64,
+    dimension: String,
+    remote: Option<Stamp>,
+}
+
+fn map_owner(host: &dyn ClientHost) -> Option<MapOwner> {
+    if !host.on(ID) { return None; }
+    let player = host.local_player()?;
+    let server = host.client_session().client_server()?;
+    let remote = if server.integrated_local { None } else { Some(stamp(host)?) };
+    Some(MapOwner {
+        account: player.uuid(),
+        epoch: player.entity().epoch().get(),
+        dimension: player.dimension(host)?.to_string(),
+        remote,
+    })
+}
+
+struct MapSnapshot {
+    owner: MapOwner,
+    prefs: claim_map::Preferences,
+    enabled: bool,
+    visual: Option<visualization::Settings>,
+}
+
+#[derive(Clone)]
+enum MapChange {
+    Preference(MapOwner, claim_map::Preferences, claim_map::Preferences),
+    Enabled(MapOwner, bool),
+    Visual(MapOwner, visualization::Settings, visualization::Settings),
+}
+
+fn change_map(host: &dyn ClientHost, change: MapChange) -> Result<(), String> {
+    use crate::public_minimap::PreferencesError;
+    let l = public_chat::settings(host).language;
+    let changed = || l.text("Мир или настройки изменились. Повторите выбор.", "The world or settings changed. Select again.").to_owned();
+    let failed = || l.text("Не удалось сохранить настройку. Прежнее значение сохранено.", "Could not save the setting. The previous value is retained.").to_owned();
+    let owner = match &change {
+        MapChange::Preference(owner, ..) | MapChange::Enabled(owner, ..) | MapChange::Visual(owner, ..) => owner,
+    };
+    if map_owner(host).as_ref() != Some(owner) { return Err(changed()); }
+    match change {
+        MapChange::Preference(_, expected, next) => crate::public_minimap::save_preferences(host, expected, next)
+            .map_err(|error| match error {
+                PreferencesError::Changed => changed(),
+                PreferencesError::Unreadable => l.text("Настройки карты не прочитаны. Файл не изменён.", "Map preferences could not be read. The file was preserved.").into(),
+                PreferencesError::Save => failed(),
+            }),
+        MapChange::Enabled(owner, expected) => {
+            if owner.remote.is_none() { return Err(changed()); }
+            crate::runtime::with_state(|state| {
+                if state.enabled != expected { return Err(changed()); }
+                state.enabled = !expected;
+                Ok(())
+            })
+        }
+        MapChange::Visual(owner, expected, next) => {
+            let remote = owner.remote.ok_or_else(changed)?;
+            client_state::state(|c| {
+                if c.scope != remote.scope || c.started != remote.started || c.visual != expected {
+                    return Err(changed());
+                }
+                if !c.visual_writable { return Err(failed()); }
+                let path = c.root.join("visualization.json");
+                let persisted = visualization::Settings::load(&path).map_err(|_| failed())?;
+                if persisted != expected {
+                    c.visual = persisted;
+                    return Err(changed());
+                }
+                next.save(&path).map_err(|_| failed())?;
+                c.visual = next;
+                Ok(())
+            })
+        }
+    }
+}
+
+fn next_value<T: Copy + PartialOrd>(values: &[T], current: T) -> T {
+    values.iter().copied().find(|value| *value > current).unwrap_or(values[0])
+}
+
+fn flag_label(l: Language, name: &str, value: bool) -> String {
+    format!("{name}: {}", on_off(l, value))
+}
+
+fn map_panel(
+    m: &mut Menu, settings: Option<&MapSnapshot>, ui: &mut Ui<'_>,
+    [left, top, inner, footer]: [f32; 4], l: Language, mouse: [f32; 2],
+) {
+    let Some(settings) = settings else {
+        ui.text(l.text("Войдите в мир, чтобы настроить карту.", "Join a world to configure the map."), [left, top], style::MUTED, 1.0);
+        return;
+    };
+    let p = settings.prefs;
+    let owner = &settings.owner;
+    let mut rows = Vec::new();
+    let pref = |text, on, next| (text, on, MapChange::Preference(owner.clone(), p, next));
+    rows.extend([
+        pref(flag_label(l, l.text("Миникарта", "Minimap"), p.minimap), p.minimap, claim_map::Preferences { minimap: !p.minimap, ..p }),
+        pref(flag_label(l, l.text("Координаты", "Coordinates"), p.coordinates), p.coordinates, claim_map::Preferences { coordinates: !p.coordinates, ..p }),
+        pref(flag_label(l, l.text("Метки", "Markers"), p.marks), p.marks, claim_map::Preferences { marks: !p.marks, ..p }),
+        pref(flag_label(l, l.text("Сетка", "Grid"), p.grid), p.grid, claim_map::Preferences { grid: !p.grid, ..p }),
+        pref(flag_label(l, l.text("Свои на миникарте", "Own on minimap"), p.own), p.own, claim_map::Preferences { own: !p.own, ..p }),
+        pref(flag_label(l, l.text("Друзья на миникарте", "Friends on minimap"), p.friends), p.friends, claim_map::Preferences { friends: !p.friends, ..p }),
+        pref(flag_label(l, l.text("Рельеф", "Terrain shading"), p.shading), p.shading, claim_map::Preferences { shading: !p.shading, ..p }),
+        pref(flag_label(l, l.text("Сохранять карту", "Save explored map"), p.remember), p.remember, claim_map::Preferences { remember: !p.remember, ..p }),
+        pref(format!("{}: {}", l.text("Слой", "Layer"), p.layer.label_in(l)), false, claim_map::Preferences { layer: p.layer.next(), ..p }),
+        pref(format!("{}: {}", l.text("Угол", "Corner"), [
+            l.text("Слева сверху", "Top left"), l.text("Справа сверху", "Top right"),
+            l.text("Слева снизу", "Bottom left"), l.text("Справа снизу", "Bottom right"),
+        ][usize::from(p.corner % 4)]), false, claim_map::Preferences { corner: (p.corner + 1) % 4, ..p }),
+        pref(format!("{}: {}", l.text("Размер", "Size"), p.size), false, claim_map::Preferences { size: next_value(&[64, 80, 96, 112, 128, 160, 192], p.size), ..p }),
+        pref(format!("{}: {} {}", l.text("Масштаб", "Scale"), p.zoom, l.text("бл./пкс", "blocks/px")), false, claim_map::Preferences { zoom: next_value(&[0.5, 1.0, 1.5, 2.0, 3.0, 4.0], p.zoom), ..p }),
+    ]);
+    if owner.remote.is_some() {
+        rows.push((flag_label(l, l.text("3D-границы", "3D borders"), settings.enabled), settings.enabled, MapChange::Enabled(owner.clone(), settings.enabled)));
+    }
+    if let Some(v) = &settings.visual {
+        let visual = |name, on, next| (flag_label(l, name, on), on, MapChange::Visual(owner.clone(), v.clone(), next));
+        rows.extend([
+            visual(l.text("Свои 3D-границы", "Own 3D borders"), v.own_visible, visualization::Settings { own_visible: !v.own_visible, ..v.clone() }),
+            visual(l.text("3D-границы друзей", "Friends' 3D borders"), v.friends_visible, visualization::Settings { friends_visible: !v.friends_visible, ..v.clone() }),
+            visual(l.text("Сквозь стены", "Through walls"), v.through_walls, visualization::Settings { through_walls: !v.through_walls, ..v.clone() }),
+        ]);
+    }
+
+    let columns = if inner >= 320.0 { 2 } else { 1 };
+    let rows_per_page = ((footer - top) / 22.0).floor().max(1.0) as usize;
+    let capacity = columns * rows_per_page;
+    let pages = rows.len().div_ceil(capacity).max(1);
+    m.page = m.page.min(pages - 1);
+    let width = (inner - (columns - 1) as f32 * 4.0) / columns as f32;
+    for (i, (text, on, change)) in rows.into_iter().skip(m.page * capacity).take(capacity).enumerate() {
+        let rect = [left + (i % columns) as f32 * (width + 4.0), top + (i / columns) as f32 * 22.0, width, 20.0];
+        let text = ui.clip(&text, width - 10.0);
+        button(ui, &mut m.hits, rect, &text, on, mouse, Some(Action::Map(change)));
+    }
+    if pages > 1 {
+        button(ui, &mut m.hits, [left, footer, 30.0, 16.0], "", false, mouse,
+            (m.page > 0).then_some(Action::Page(-1)));
+        ui.icon(style::Icon::Back, [left + 10.0, footer + 3.0, 10.0, 10.0], style::TEXT);
+        ui.text(&format!("{}/{}", m.page + 1, pages), [left + 36.0, footer + 4.0], style::MUTED, 1.0);
+        button(ui, &mut m.hits, [left + inner - 30.0, footer, 30.0, 16.0], "", false, mouse,
+            (m.page + 1 < pages).then_some(Action::Page(1)));
+        ui.icon(style::Icon::Next, [left + inner - 20.0, footer + 3.0, 10.0, 10.0], style::TEXT);
     }
 }
 
@@ -749,6 +918,7 @@ pub fn pressed(host: &mut dyn ClientHost, screen: &ScreenView<'_>, button: i32) 
         Action::Auto(on) => crate::mod_entry::set_relay_autoconnect(host, on),
         Action::Click(expected, change) => crate::public_click::change(host, expected, change)
             .then_some(()).ok_or_else(|| public_chat::settings(host).language.text("Настройки изменились.", "Settings changed.").to_owned()),
+        Action::Map(change) => change_map(&*host, change),
         Action::Setting(key, on) => save_preference(&*host, key, if on { "true" } else { "false" }),
         Action::Ore(prefs) => save_ore(&*host, prefs),
         Action::Language(language) => save_preference(&*host, "language", language.code()),
@@ -851,6 +1021,8 @@ mod tests {
                     waypoints: Some((0..64).map(|id| crate::waypoints::Waypoint { id, name: format!("Point{id}"), dimension: "minecraft:overworld".into(), position: [1.0, 64.0, -2.0], color: 0xffcc55, kind: crate::waypoints::MarkerKind::Pin }).collect()),
                     waypoint_epoch: Some(1),
                     ore: Some(crate::experimental::Preferences { allowed: true, ..Default::default() }), ore_status: "Ore highlight: off".into(),
+                    map: Some(MapSnapshot { owner: MapOwner { account: 1, epoch: 1, dimension: "minecraft:overworld".into(), remote: Some(stamp.clone()) },
+                        prefs: claim_map::Preferences::default(), enabled: false, visual: Some(visualization::Settings::default()) }),
                 };
                 let mut canvas = Canvas::new(size);
                 let mut ui = Ui { canvas: &mut canvas, measure: &Font, prefs: style::Preferences::default() };
@@ -864,13 +1036,53 @@ mod tests {
                 if matches!(tab, Tab::Chat | Tab::Settings) {
                     assert!(m.hits.iter().any(|(_, a)| matches!(a, Action::Language(next) if *next == language.other())));
                 }
-                if matches!(tab, Tab::Chat | Tab::Helpers | Tab::Waypoints | Tab::Settings | Tab::Experiments) {
+                if matches!(tab, Tab::Chat | Tab::Helpers | Tab::Waypoints | Tab::MapClaims | Tab::Settings | Tab::Experiments) {
                     for (i, (a, _)) in m.hits.iter().enumerate() {
                         for (b, _) in m.hits.iter().skip(i + 1) {
                             assert!(a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0]
                                 || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1]);
                         }
                     }
+                }
+                if tab == Tab::MapClaims {
+                    let mut controls = [0; 3];
+                    let mut jump = 0;
+                    loop {
+                        assert!(jump < 16);
+                        m.page = jump;
+                        paint(&mut m, &s, &mut ui, [0.0, 0.0]);
+                        for (_, action) in &m.hits {
+                            match action {
+                                Action::Map(MapChange::Preference(owner, before, after)) => {
+                                    assert_eq!(owner, &s.map.as_ref().unwrap().owner);
+                                    assert_ne!(before, after);
+                                    assert_eq!((before.mobs, before.mob_hidden), (after.mobs, after.mob_hidden));
+                                    controls[0] += 1;
+                                }
+                                Action::Map(MapChange::Enabled(owner, false)) => {
+                                    assert_eq!(owner, &s.map.as_ref().unwrap().owner);
+                                    controls[1] += 1;
+                                }
+                                Action::Map(MapChange::Visual(owner, before, after)) => {
+                                    assert_eq!(owner, &s.map.as_ref().unwrap().owner);
+                                    assert_ne!(before, after);
+                                    controls[2] += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !m.hits.iter().any(|(_, action)| matches!(action, Action::Page(1))) { break; }
+                        jump += 1;
+                    }
+                    assert_eq!(controls, [12, 1, 3]);
+                    let map = s.map.as_mut().unwrap();
+                    map.owner.remote = None;
+                    map.visual = None;
+                    paint(&mut m, &s, &mut ui, [0.0, 0.0]);
+                    assert!(!m.hits.iter().any(|(_, a)| matches!(a, Action::Map(MapChange::Enabled(..) | MapChange::Visual(..)))));
+                    s.map = None;
+                    paint(&mut m, &s, &mut ui, [0.0, 0.0]);
+                    assert!(!m.hits.iter().any(|(_, a)| matches!(a, Action::Map(_))));
                 }
                 if tab == Tab::Helpers {
                     assert!(m.hits.iter().any(|(_, a)| matches!(a, Action::Setting("auto_totem", false))));

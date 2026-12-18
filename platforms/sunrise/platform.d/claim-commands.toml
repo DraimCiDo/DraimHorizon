@@ -1,7 +1,23 @@
 # Typed commands reach public owners through public_typed: teleport and trade cards, auto-trust, /claims,
 # /claim and /unclaim memory. /claimborders, /horizonmenu, /wp, /waypoint, /party, /friend, /r and
-# /reply are public client commands. /shop went with the market tools. Observed land from
-# `/claim info` has no public owner yet and is not collected on Sunrise.
+# /reply are public client commands. /shop went with the market tools. Manually typed /claim info
+# feeds the public observations controller; it never sends commands or parses action-bar text.
+
+[module_override.claim-observations]
+to_crate = true
+reason = "public Sunrise claims reuse the exact observation parser and separate bounded book"
+
+[[module]]
+id = "public-claim-observations"
+file = "crates/sunrise-client-gameplay/src/game.rs"
+name = "claim_borders_claim_observations"
+source = "public_state/claim_observations.rs"
+
+[[rewrite]]
+pattern = '''super::claim_borders::'''
+replace = '''crate::runtime::'''
+files = ["claim_observations.rs"]
+
 [injection.command]
 drop = true
 reason = "typed commands reach their public owners through public_typed and public client commands"

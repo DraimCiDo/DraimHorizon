@@ -574,6 +574,7 @@ pub fn received(host: &dyn ClientHost, system: bool, overlay: bool, message: &Te
     load_settings(host);
     follow_scope(host);
     let line = host.text_string(message);
+    crate::public_claim_observations::received(host, system, overlay, &line);
     crate::public_claims::observe(system, &line);
     if system {
         crate::public_trust::server(&line);

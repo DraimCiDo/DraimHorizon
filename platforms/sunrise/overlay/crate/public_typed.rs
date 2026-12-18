@@ -22,6 +22,7 @@ pub fn key(host: &mut dyn ClientHost, screen: &ScreenView<'_>, key: &str, repeat
         public_trust::manual(command);
         public_claims::typed(command);
         public_claims_memory::typed(&*host, command);
+        crate::public_claim_observations::typed(&*host, command);
         if let Some(body) = smp.then(|| outgoing::team_body(&line)).flatten() {
             public_outgoing::command_text(host, outgoing::TEAM_CHAT, body, false)
         } else {

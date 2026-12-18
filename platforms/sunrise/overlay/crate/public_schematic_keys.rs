@@ -64,7 +64,26 @@ const KEYS: [&str; 10] = [
     "schematic_forward", "schematic_back", "schematic_left", "schematic_right",
     "schematic_up_down", "schematic_down",
 ];
-pub fn reset() { state(|s| { s.keys = [false; 10]; s.owner = None; }); }
+/// Only the selection is per login. Do not edit the saved placements or visibility on a switch.
+fn observe_owner(s: &mut State, owner: Option<(u128, u64)>, keys: [bool; 10]) {
+    if s.owner != owner {
+        s.owner = owner;
+        s.places.active = None;
+        s.keys = keys;
+        s.revision = s.revision.wrapping_add(1);
+    }
+}
+pub fn reset() { state(|s| { observe_owner(s, None, [false; 10]); s.keys = [false; 10]; }); }
+
+/// Return only geometry inputs. The renderer never reads a file or holds this lock across a host call.
+pub fn selected_anchor(owner: (u128, u64), scope: &str) -> Option<([i32; 3], u8)> {
+    state(|s| anchor(s, owner, scope))
+}
+fn anchor(s: &State, owner: (u128, u64), scope: &str) -> Option<([i32; 3], u8)> {
+    if s.owner != Some(owner) || !s.places.loaded { return None; }
+    let p = s.places.list.get(s.places.active?)?;
+    (p.visible && p.scope == scope).then_some((p.origin, p.rotation))
+}
 pub fn command(host: &mut dyn ClientHost, invocation: &mod_api::CommandInvocation) -> Option<i32> {
     let args = invocation.arguments.iter().find_map(|arg| match &arg.value {
         mod_api::CommandArgumentValue::String(value) if arg.name == "args" => Some(value.as_str()), _ => None,
@@ -85,8 +104,8 @@ pub fn command(host: &mut dyn ClientHost, invocation: &mod_api::CommandInvocatio
         }).collect::<Vec<_>>()
     });
     let l = crate::public_chat::settings(host).language;
-    let help = l.text("Выбор предпросмотра: /horizonschematic <номер>. Клавиши настраиваются в управлении.",
-        "Select a preview with /horizonschematic <number>. Bind its keys in Controls.");
+    let help = l.text("Выберите размещение: /horizonschematic <номер>. У видимого размещения отмечается начало: красная ось X, синяя Z. Блоки схемы пока не показаны. Клавиши настраиваются в управлении.",
+        "Select a placement: /horizonschematic <number>. A visible placement shows its origin: red X, blue Z. Schematic blocks are not drawn yet. Bind its keys in Controls.");
     let _ = host.chat_line(mod_api::Text::literal(help));
     for line in lines { let _ = host.chat_line(mod_api::Text::literal(line)); }
     Some(1)
@@ -123,7 +142,7 @@ pub fn tick(host: &mut dyn ClientHost) {
         if s.path.as_ref() != Some(&path) {
             s.path = Some(path.clone()); s.places = Places::default(); s.revision = s.revision.wrapping_add(1);
         }
-        if s.owner != current { s.owner = current; s.keys = keys; s.revision = s.revision.wrapping_add(1); }
+        observe_owner(s, current, keys);
         let fresh = edges(&mut s.keys, keys, playing);
         if let Some(rx) = &s.pending {
             match rx.try_recv() {
@@ -199,6 +218,23 @@ mod tests {
         Places { loaded: true, active: Some(0), list: vec![model::Placement {
             scope: "server#dim".into(), file: "house".into(), origin: [0; 3], rotation: 8, visible: true,
         }] }
+    }
+    #[test]
+    fn selection_is_scoped_and_reconnect_does_not_change_saved_placements() {
+        let owner = (10, 7);
+        let mut s = State { owner: Some(owner), places: sample(), ..State::default() };
+        assert_eq!(anchor(&s, owner, "server#dim"), Some(([0; 3], 8)));
+        assert_eq!(anchor(&s, owner, "other#dim"), None);
+        assert_eq!(anchor(&s, (11, 7), "server#dim"), None);
+        s.places.list[0].visible = false;
+        assert_eq!(anchor(&s, owner, "server#dim"), None);
+        let saved = s.places.list.clone();
+        let rev = s.revision;
+        observe_owner(&mut s, Some((10, 8)), [true; 10]);
+        assert_ne!(s.revision, rev);
+        assert_eq!(s.places.active, None);
+        assert_eq!(s.places.list, saved);
+        assert_eq!(anchor(&s, (10, 8), "server#dim"), None);
     }
     #[test]
     fn movement_preserves_mirror_and_only_edits_the_selected_world() {
