@@ -1,5 +1,9 @@
 # История версий
 
+## 1.9.7
+
+- On Sunrise, keep checking visible schematic positions beyond the nearest already-built blocks so nearby gaps can appear in the ghost preview. The existing per-frame limits are unchanged.
+
 ## 1.9.6
 
 - On Sunrise Full, use J → Schematics → Files to save and select a placement at your feet from an existing local .litematic. The file is validated before saving; existing files and placements are kept, and no blocks are placed.

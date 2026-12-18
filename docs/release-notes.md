@@ -1,5 +1,7 @@
-## DraimHorizon 1.9.6
+## DraimHorizon 1.9.7
 
-**Sunrise Full: create saved schematic placements.** In a supported server world, open **J → Schematics → Files** and choose **Save at feet** next to a captured or imported local .litematic. The mod validates the file before saving and selects the new placement for the existing preview and verification tools. It keeps existing files and placements and does not place blocks, send server commands, or share files.
+**Sunrise schematic preview.** A block that needs placing can now appear in an otherwise mostly finished schematic even when the nearest 512 positions are already filled. Visible positions are checked in batches while the previously shown ghosts are rechecked every frame. Only currently loaded, visible air positions are drawn.
 
-The new Files action is not available in Test Preview or integrated single-player. Sunrise publication stays paused. Horizon gameplay and Discover are unchanged.
+The 512 position checks and 256 ghost blocks per frame stay unchanged. The preview does not load chunks, place blocks, or edit the world. The Test Preview profile and release settings are unchanged.
+
+Sunrise publication remains paused; no release upload or Discover functionality is enabled.

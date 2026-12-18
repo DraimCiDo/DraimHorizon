@@ -3,7 +3,9 @@ use crate::{
     public_schematic_keys, schematic,
     schematic_places::{LayerMode, Placement},
 };
-use mod_api::{ClientHost, HudMode, ModelInstance, ModelRef, WorldDrawContext, WorldRenderView};
+use mod_api::{
+    ClientHost, HudMode, LevelRef, ModelInstance, ModelRef, WorldDrawContext, WorldRenderView,
+};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
@@ -43,6 +45,7 @@ struct Preview {
     loaded: Option<Result<Arc<Shape>, Failure>>,
     models: Vec<Option<ModelRef>>,
     cursor: usize,
+    sweep: Sweep,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +65,11 @@ static PREVIEW: Mutex<Preview> = Mutex::new(Preview {
     loaded: None,
     models: Vec::new(),
     cursor: 0,
+    sweep: Sweep {
+        level: None,
+        next: 0,
+        retained: Vec::new(),
+    },
 });
 
 fn update<T>(f: impl FnOnce(&mut Preview) -> T) -> T {
@@ -75,6 +83,7 @@ impl Preview {
         self.loaded = None;
         self.models.clear();
         self.cursor = 0;
+        self.sweep = Sweep::default();
     }
 
     fn result(&mut self, serial: u64, result: Result<Shape, Failure>) {
@@ -93,6 +102,7 @@ pub(crate) fn reload_models() {
         p.models_epoch = p.models_epoch.wrapping_add(1);
         p.models.clear();
         p.cursor = 0;
+        p.sweep = Sweep::default();
     });
 }
 
@@ -384,6 +394,100 @@ fn distance(at: [i32; 3], camera: [f64; 3]) -> f64 {
         .sum()
 }
 
+#[derive(Clone, Copy)]
+struct Candidate<T> {
+    index: usize,
+    at: [i32; 3],
+    distance: f64,
+    model: T,
+}
+
+#[derive(Clone, Default)]
+struct Sweep {
+    level: Option<LevelRef>,
+    next: usize,
+    retained: Vec<usize>,
+}
+impl Sweep {
+    fn for_level(&mut self, level: LevelRef) {
+        if self.level != Some(level) {
+            *self = Self {
+                level: Some(level),
+                ..Self::default()
+            };
+        }
+    }
+
+    fn sample<T: Copy>(
+        &mut self,
+        candidates: &[Candidate<T>],
+        mut is_air: impl FnMut([i32; 3]) -> bool,
+    ) -> Vec<Candidate<T>> {
+        let mut air = Vec::new();
+        let mut reads = 0;
+        for &index in &self.retained {
+            if let Ok(i) = candidates.binary_search_by_key(&index, |c| c.index) {
+                let candidate = candidates[i];
+                reads += 1;
+                if is_air(candidate.at) {
+                    air.push(candidate);
+                }
+            }
+        }
+        let start = candidates.partition_point(|c| c.index < self.next);
+        for &candidate in candidates[start..].iter().chain(&candidates[..start]) {
+            if self.retained.binary_search(&candidate.index).is_ok() {
+                continue;
+            }
+            if reads == MAX_WORLD_READS {
+                self.next = candidate.index;
+                break;
+            }
+            reads += 1;
+            if is_air(candidate.at) {
+                air.push(candidate);
+            }
+        }
+        air.sort_unstable_by(|a, b| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then_with(|| a.at.cmp(&b.at))
+        });
+        air.truncate(MAX_INSTANCES);
+        self.retained = air.iter().map(|c| c.index).collect();
+        self.retained.sort_unstable();
+        air
+    }
+}
+
+fn candidates<T: Copy>(
+    cells: &[Cell],
+    models: &[Option<T>],
+    visible: &HashSet<[i32; 3]>,
+    camera: [f64; 3],
+) -> Vec<Candidate<T>> {
+    cells
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &(at, slot))| {
+            let model = models.get(slot).copied().flatten()?;
+            let distance = distance(at, camera);
+            if distance > RANGE_SQUARED
+                || !distance.is_finite()
+                || !visible.contains(&at.map(|n| n.div_euclid(16) * 16))
+            {
+                return None;
+            }
+            Some(Candidate {
+                index,
+                at,
+                distance,
+                model,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn submit(
     host: &dyn ClientHost,
     view: &WorldRenderView<'_>,
@@ -407,68 +511,55 @@ pub(crate) fn submit(
     let Some(level) = player.level(host) else {
         return;
     };
-    let Some((shape, models)) = update(|p| {
-        if p.key.as_ref() != Some(&key) {
+    let Some((serial, models_epoch, shape, models, mut sweep)) = update(|p| {
+        if p.key.as_ref() != Some(&key) || p.models.is_empty() {
             return None;
         }
         let shape = Arc::clone(p.loaded.as_ref()?.as_ref().ok()?);
-        (!p.models.is_empty()).then(|| (shape, p.models.clone()))
+        p.sweep.for_level(level);
+        Some((
+            p.serial,
+            p.models_epoch,
+            shape,
+            p.models.clone(),
+            p.sweep.clone(),
+        ))
     }) else {
         return;
     };
     let visible: HashSet<_> = view.sections.iter().map(|s| s.origin).collect();
-    let camera = view.camera_position();
-    let mut candidates: Vec<_> = shape
-        .cells
-        .iter()
-        .filter_map(|&(at, slot)| {
-            let model = models.get(slot).copied().flatten()?;
-            let distance = distance(at, camera);
-            if distance > RANGE_SQUARED
-                || !distance.is_finite()
-                || !visible.contains(&at.map(|n| n.div_euclid(16) * 16))
-            {
-                return None;
-            }
-            Some((distance, at, model))
-        })
-        .collect();
-    let nearest = |a: &(f64, [i32; 3], ModelRef), b: &(f64, [i32; 3], ModelRef)| {
-        a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-    };
-    if candidates.len() > MAX_WORLD_READS {
-        candidates.select_nth_unstable_by(MAX_WORLD_READS, nearest);
-        candidates.truncate(MAX_WORLD_READS);
-    }
-    candidates.sort_unstable_by(nearest);
+    let candidates = candidates(&shape.cells, &models, &visible, view.camera_position());
     let air = ["minecraft:air", "minecraft:cave_air", "minecraft:void_air"]
         .map(|name| host.block_key(name));
     let mut chunks = HashMap::new();
-    let mut batches: HashMap<ModelRef, Vec<ModelInstance>> = HashMap::new();
-    // Bound actual world reads as well as geometry, even for an already fully built schematic.
-    let mut drawn = 0;
-    for (_, at, model) in candidates {
+    let projected = sweep.sample(&candidates, |at| {
         let chunk = [at[0].div_euclid(16), at[2].div_euclid(16)];
         if !*chunks
             .entry(chunk)
             .or_insert_with(|| host.chunk(level, chunk).is_some())
         {
-            continue;
+            return false;
         }
-        let Some(existing) = level.block_state(host, at) else {
-            continue;
-        };
-        if !air.contains(&Some(existing.block())) {
-            continue;
+        level
+            .block_state(host, at)
+            .is_some_and(|existing| air.contains(&Some(existing.block())))
+    });
+    let current = update(|p| {
+        if p.serial != serial || p.models_epoch != models_epoch || p.sweep.level != sweep.level {
+            return false;
         }
+        p.sweep = sweep;
+        true
+    });
+    if !current {
+        return;
+    }
+    let mut batches: HashMap<ModelRef, Vec<ModelInstance>> = HashMap::new();
+    for Candidate { at, model, .. } in projected {
         batches
             .entry(model)
             .or_default()
             .push(ModelInstance::at(at.map(f64::from), u32::MAX).with_color(COLOR));
-        drawn += 1;
-        if drawn == MAX_INSTANCES {
-            break;
-        }
     }
     for (model, instances) in batches {
         let _ = draw.draw_model_instances(model, &instances);
@@ -597,6 +688,130 @@ mod tests {
         let last = zip.len() - 1;
         zip[last] ^= 0x80;
         assert_eq!(unpack(zip), Err(Failure::Invalid));
+    }
+
+    #[test]
+    fn stationary_built_nearest_prefix_does_not_hide_the_next_missing_block() {
+        let missing = [16, 0, 0];
+        let mut cells: Vec<Cell> = (0..512).map(|n| ([n % 8, n / 8 % 8, n / 64], 0)).collect();
+        cells.push((missing, 0));
+        let camera = [0.0; 3];
+        assert!(
+            cells[..512]
+                .iter()
+                .all(|(at, _)| distance(*at, camera) < distance(missing, camera))
+        );
+        let visible = HashSet::from([[0; 3], [16, 0, 0]]);
+        let candidates = candidates(&cells, &[Some(())], &visible, camera);
+        assert_eq!(candidates.len(), 513);
+        let mut sweep = Sweep::default();
+        let mut reads = 0;
+        assert!(
+            sweep
+                .sample(&candidates, |at| {
+                    reads += 1;
+                    at == missing
+                })
+                .is_empty()
+        );
+        assert_eq!(reads, MAX_WORLD_READS);
+        let projected = sweep.sample(&candidates, |at| at == missing);
+        assert_eq!(
+            projected.iter().map(|c| c.at).collect::<Vec<_>>(),
+            [missing]
+        );
+        let projected = sweep.sample(&candidates, |at| at == missing);
+        assert_eq!(
+            projected.iter().map(|c| c.at).collect::<Vec<_>>(),
+            [missing]
+        );
+        let mut first = None;
+        assert!(
+            sweep
+                .sample(&candidates, |at| {
+                    first.get_or_insert(at);
+                    false
+                })
+                .is_empty()
+        );
+        assert_eq!(first, Some(missing));
+        assert!(sweep.retained.is_empty());
+    }
+
+    #[test]
+    fn sweep_reaches_every_candidate_while_drawing_and_reading_at_most_the_limits() {
+        let cells: Vec<Cell> = (0..4096)
+            .map(|n| ([n % 16, n / 16 % 16, n / 256], 0))
+            .collect();
+        let visible = HashSet::from([[0; 3]]);
+        let candidates = candidates(&cells, &[Some(())], &visible, [0.0; 3]);
+        assert_eq!(candidates.len(), MAX_SHAPE);
+        let mut sweep = Sweep::default();
+        let mut seen = HashSet::new();
+        for _ in 0..MAX_SHAPE.div_ceil(MAX_WORLD_READS - MAX_INSTANCES) {
+            let mut frame = HashSet::new();
+            let projected = sweep.sample(&candidates, |at| {
+                assert!(frame.insert(at), "duplicate read in the same frame");
+                seen.insert(at);
+                true
+            });
+            assert_eq!(frame.len(), MAX_WORLD_READS);
+            assert_eq!(projected.len(), MAX_INSTANCES);
+            assert!(
+                projected
+                    .windows(2)
+                    .all(|pair| pair[0].distance <= pair[1].distance)
+            );
+        }
+        assert_eq!(seen.len(), MAX_SHAPE);
+    }
+
+    #[test]
+    fn changing_visibility_and_level_cannot_reuse_old_ghosts() {
+        let cells = [
+            ([0; 3], 0),
+            ([16, 0, 0], 0),
+            ([64, 0, 0], 0),
+            ([1, 0, 0], 1),
+        ];
+        let models = [Some(()), None];
+        let first = candidates(
+            &cells,
+            &models,
+            &HashSet::from([[0; 3], [64, 0, 0]]),
+            [0.0; 3],
+        );
+        let second = candidates(&cells, &models, &HashSet::from([[16, 0, 0]]), [0.0; 3]);
+        let mut preview = Preview::default();
+        let current = LevelRef::with_generation(
+            mod_api::WorldEpoch::new(1),
+            mod_api::DimensionKey::OVERWORLD,
+            1,
+        );
+        let next = LevelRef::with_generation(
+            mod_api::WorldEpoch::new(1),
+            mod_api::DimensionKey::OVERWORLD,
+            2,
+        );
+        preview.sweep.for_level(current);
+        assert_eq!(preview.sweep.sample(&first, |_| true)[0].at, [0; 3]);
+        let mut read = Vec::new();
+        assert!(
+            preview
+                .sweep
+                .sample(&second, |at| {
+                    read.push(at);
+                    false
+                })
+                .is_empty()
+        );
+        assert_eq!(read, [[16, 0, 0]]);
+        preview.sweep.next = 512;
+        preview.sweep.for_level(next);
+        assert_eq!(preview.sweep.next, 0);
+        assert!(preview.sweep.retained.is_empty());
+        preview.switch(None);
+        assert!(preview.sweep.level.is_none());
     }
 
     #[test]
