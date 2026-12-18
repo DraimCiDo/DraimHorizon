@@ -1,5 +1,10 @@
 # История версий
 
+## 1.8.0
+
+- On Sunrise, render translucent models from a selected saved schematic in nearby visible loaded sections, only where the destination block is air.
+- Add a read-only Sunrise tooltip preview for supported SMP market and auction inventories opened by manually typing `/market`, `/shop`, or `/ah`. The current Test Preview build still leaves commerce off.
+
 ## 1.7.0
 
 - Show the player’s most recent death on the Sunrise explored map in its recorded dimension.

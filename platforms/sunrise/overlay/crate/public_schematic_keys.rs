@@ -80,9 +80,15 @@ pub fn selected_anchor(owner: (u128, u64), scope: &str) -> Option<([i32; 3], u8)
     state(|s| anchor(s, owner, scope))
 }
 fn anchor(s: &State, owner: (u128, u64), scope: &str) -> Option<([i32; 3], u8)> {
+    placement(s, owner, scope).map(|p| (p.origin, p.rotation))
+}
+pub(crate) fn selected_placement(owner: (u128, u64), scope: &str) -> Option<model::Placement> {
+    state(|s| placement(s, owner, scope).cloned())
+}
+fn placement<'a>(s: &'a State, owner: (u128, u64), scope: &str) -> Option<&'a model::Placement> {
     if s.owner != Some(owner) || !s.places.loaded { return None; }
     let p = s.places.list.get(s.places.active?)?;
-    (p.visible && p.scope == scope).then_some((p.origin, p.rotation))
+    (p.visible && p.scope == scope).then_some(p)
 }
 pub fn command(host: &mut dyn ClientHost, invocation: &mod_api::CommandInvocation) -> Option<i32> {
     let args = invocation.arguments.iter().find_map(|arg| match &arg.value {
@@ -91,6 +97,7 @@ pub fn command(host: &mut dyn ClientHost, invocation: &mod_api::CommandInvocatio
     let server = host.client_session().client_server().and_then(|s| s.address)?;
     let dimension = host.local_player()?.dimension(host)?.to_string();
     let scope = format!("{server}#{dimension}");
+    if args.trim() == "status" { return crate::public_schematic_ghost::status(host); }
     let selected = args.trim().parse::<usize>().ok().and_then(|n| n.checked_sub(1));
     let lines = state(|s| {
         if !s.places.loaded { return vec!["Placements are loading. Try again after joining the world.".to_owned()]; }
@@ -104,8 +111,9 @@ pub fn command(host: &mut dyn ClientHost, invocation: &mod_api::CommandInvocatio
         }).collect::<Vec<_>>()
     });
     let l = crate::public_chat::settings(host).language;
-    let help = l.text("Выберите размещение: /horizonschematic <номер>. У видимого размещения отмечается начало: красная ось X, синяя Z. Блоки схемы пока не показаны. Клавиши настраиваются в управлении.",
-        "Select a placement: /horizonschematic <number>. A visible placement shows its origin: red X, blue Z. Schematic blocks are not drawn yet. Bind its keys in Controls.");
+    if selected.is_some() { crate::public_schematic_ghost::retry(); }
+    let help = l.text("Выберите размещение: /horizonschematic <номер>. У видимого размещения отмечается начало: красная ось X, синяя Z. Бета-проекция показывает пустые места для блоков рядом. Проверка: /horizonschematic status. Клавиши настраиваются в управлении.",
+        "Select a placement: /horizonschematic <number>. A visible placement shows its origin: red X, blue Z. The beta shows schematic blocks at empty positions nearby. Check /horizonschematic status. Bind its keys in Controls.");
     let _ = host.chat_line(mod_api::Text::literal(help));
     for line in lines { let _ = host.chat_line(mod_api::Text::literal(line)); }
     Some(1)

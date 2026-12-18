@@ -3,7 +3,7 @@
 # map, minimap, HUD markers, relay, sidebar cards, ore highlight and keys.
 [injection.social-tick]
 drop = true
-reason = "public_relay ticks the relay; schematic ghosts, capture and verification are disabled on Sunrise"
+reason = "public_relay ticks the relay; Sunrise schematic preview uses public geometry; capture and verification remain disabled"
 
 [injection.social-hud]
 drop = true

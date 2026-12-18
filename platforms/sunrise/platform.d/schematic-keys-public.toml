@@ -22,3 +22,21 @@ replace = '''fn with_places<T>(game: &Game<'_>, f: impl FnOnce(&mut Places) -> T
 }
 fn save'''
 files = ["schematic_view.rs"]
+
+[module_override.schematic]
+to_crate = true
+reason = "Sunrise's read-only preview shares the checked schematic importer"
+
+[[module]]
+id = "public-schematic-model"
+file = "crates/sunrise-client-gameplay/src/game.rs"
+name = "claim_borders_schematic"
+source = "public_state/schematic.rs"
+
+[[rewrite]]
+pattern = 'use super::claim_borders_navigation::Pos;'
+replace = 'use crate::schematic_places::Pos;'
+files = ["schematic.rs"]
+
+[smod.dependencies]
+flate2 = '{ version = "=1.1.10", default-features = false, features = ["rust_backend"] }'

@@ -67,6 +67,7 @@ impl Hooks for Mod {
         public_click::release(host);
         public_player_helpers::tick(host);
         public_schematic_keys::tick(host);
+        public_schematic_ghost::tick(&*host);
         public_chat::tick(&*host);
         if !TEST_PREVIEW { public_claims_memory::tick(host); }
         public_outgoing::tick(host);
@@ -127,6 +128,7 @@ impl Hooks for Mod {
         public_claim_borders::submit(host, event.draw);
         public_ore::submit(host, event.draw);
         public_schematic_anchor::submit(host, event.view, event.draw);
+        public_schematic_ghost::submit(host, event.view, event.draw);
     }
 
     fn client_packet(&self, host: &mut dyn ClientHost, event: &mut mod_api::ClientPacketEvent<'_>) {
@@ -185,6 +187,7 @@ impl Hooks for Mod {
         public_menu::closing(event.screen);
         public_inventory_search::closing(event.screen);
         public_inventory_sort::closing(event.screen);
+        public_commerce_preview::closing(event.screen);
     }
     fn screen_mouse_scrolled_pre(
         &self,
@@ -348,6 +351,7 @@ impl Hooks for Mod {
         }
         public_inventory_search::draw(host, event.screen, event.draw);
         public_inventory_sort::draw(host, event.screen, event.draw);
+        public_commerce_preview::draw(host, event.screen, event.draw);
         // The outgoing-translation button on the chat screen.
         if event.screen.id == "chat" && host.on("draimhorizon") {
             public_chat_view::draw_on_screen(host, event.draw, |host, ui| {
@@ -405,6 +409,10 @@ impl Hooks for Mod {
         }
         mod_api::Flow::Continue
     }
+    fn client_resources_reloaded(&self, _: &dyn mod_api::ClientReloadHost, _: &mut mod_api::ClientResourcesReloadedEvent) {
+        public_schematic_ghost::reload_models();
+    }
+
     fn client_stopping(&self, _: &mut dyn ClientHost, _: &mut mod_api::ClientStoppingEvent) {
         public_chat::finish();
         public_map::finish();

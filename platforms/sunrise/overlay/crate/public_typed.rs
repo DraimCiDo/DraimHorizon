@@ -18,6 +18,7 @@ pub fn key(host: &mut dyn ClientHost, screen: &ScreenView<'_>, key: &str, repeat
         return team;
     };
     let queued = if let Some(command) = line.strip_prefix('/') {
+        crate::public_commerce_preview::submitted(&*host, command);
         public_teleport::typed(command);
         public_trust::manual(command);
         public_claims::typed(command);
@@ -58,4 +59,5 @@ pub fn tick(host: &mut dyn ClientHost) {
 pub fn reset() {
     CLOSE.store(false, Ordering::Relaxed);
     typed_commands::clear();
+    crate::public_commerce_preview::reset();
 }

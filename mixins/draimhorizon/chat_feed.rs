@@ -203,10 +203,30 @@ fn auction_notice(line: &str) -> Option<AuctionNotice> {
             n.parse::<u32>().is_ok_and(|n| n > 0) && !item.trim().is_empty()
         })
     }
-    fn coins(s: &str) -> bool {
+    fn coin_value(s: &str) -> Option<i64> {
         s.strip_suffix(" coins")
             .and_then(super::claim_borders_economy::money)
-            .is_some()
+    }
+    fn coins(s: &str) -> bool {
+        coin_value(s).is_some()
+    }
+    fn sale_price(s: &str) -> bool {
+        let Some(s) = s.strip_suffix('.') else {
+            return false;
+        };
+        let Some((gross, balance)) = s.split_once(" (") else {
+            return coins(s);
+        };
+        let Some((fee, net)) = balance
+            .strip_suffix(" net)")
+            .and_then(|split| split.split_once(" fee, "))
+        else {
+            return false;
+        };
+        match (coin_value(gross), coin_value(fee), coin_value(net)) {
+            (Some(gross), Some(fee), Some(net)) => fee.checked_add(net) == Some(gross),
+            _ => false,
+        }
     }
     if line.len() > 2048 {
         return None;
@@ -237,16 +257,12 @@ fn auction_notice(line: &str) -> Option<AuctionNotice> {
         let (id, rest) = rest.split_once(" (")?;
         let (item, rest) = rest.rsplit_once(") sold to ")?;
         let (buyer, price) = rest.split_once(" for ")?;
-        return (listing_id(id)
-            && goods(item)
-            && player_name(buyer)
-            && price.strip_suffix('.').is_some_and(coins))
-        .then_some(AuctionNotice::Sold);
+        return (listing_id(id) && goods(item) && player_name(buyer) && sale_price(price))
+            .then_some(AuctionNotice::Sold);
     }
     let (buyer, rest) = line.split_once(" bought your ")?;
     let (item, price) = rest.rsplit_once(" for ")?;
-    (player_name(buyer) && goods(item) && price.strip_suffix('.').is_some_and(coins))
-        .then_some(AuctionNotice::Sold)
+    (player_name(buyer) && goods(item) && sale_price(price)).then_some(AuctionNotice::Sold)
 }
 fn party_channel(line: &str) -> Channel {
     if line.starts_with("[Party] ") || line.starts_with("[Пати] ") {
@@ -1735,6 +1751,32 @@ mod tests {
         assert_eq!(f.entries[2].kind, Kind::Death);
         assert_eq!(classify("Steve покинул игру").0, Kind::Presence);
         assert_eq!(classify("Steve был убит зомби").0, Kind::Death);
+    }
+    #[test]
+    fn sale_receipts_with_fees_require_consistent_balances_and_system_origin() {
+        let mut f = Feed::default();
+        let line =
+            "Azael_Nya bought your 1 enchanted book for 800 coins (24 coins fee, 776 coins net).";
+        let component = serde_json::json!({"text": line});
+        f.push_component(line, &component, 1, Preferences::default());
+        assert_eq!(f.entries[0].auction, Some(AuctionNotice::Sold));
+        assert_eq!(f.entries[0].channel, Channel::Trade);
+        assert_eq!(
+            auction_notice(
+                "Auction #1 (3 emerald) sold to Steve for 400 coins (12 coins fee, 388 coins net)."
+            ),
+            Some(AuctionNotice::Sold)
+        );
+        let mut player = Feed::default();
+        player.push_player_component(line, &component, 1, Preferences::default());
+        assert_eq!(player.entries[0].auction, None);
+        for fake in [
+            "Alex bought your 1 book for 800 coins (24 coins fee, 775 coins net).",
+            "Alex bought your 1 book for 800 coins (24 coins fee).",
+            "Alex bought your 1 book for 800 coins (24 coins fee, 776 coins net). extra",
+        ] {
+            assert_eq!(auction_notice(fake), None);
+        }
     }
     #[test]
     fn friends_view_includes_existing_important_chat_without_changing_other_tabs() {
