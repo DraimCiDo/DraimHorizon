@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "draimhorizon"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "claim-borders-relay-client",
  "serde_json",

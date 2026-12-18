@@ -1,5 +1,9 @@
 # История версий
 
+## 1.9.4
+
+- Add a dedicated pull-request check for Sunrise Full and Test Preview packages using the pinned official SDK. The check does not publish artifacts or releases.
+
 ## 1.9.3
 
 - On Sunrise, add a localized Schematics tab with saved-placement selection, preview status, verification, capture tools and Map Art folders. The HUD shows the current selection's preview status.
