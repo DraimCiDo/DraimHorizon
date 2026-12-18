@@ -95,6 +95,7 @@ impl Hooks for Mod {
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
         public_minimap::draw(host, event.draw);
         public_hud::draw(host, event.draw);
+        public_schematic_panel::draw_hud(host, event.draw);
         public_teleport::draw(host, event.draw);
         public_server_ui::draw(host, event.draw);
     }

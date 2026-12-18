@@ -561,11 +561,6 @@ pub(crate) fn command(
     host: &mut dyn ClientHost,
     invocation: &mod_api::CommandInvocation,
 ) -> Option<i32> {
-    let l = crate::public_chat::settings(host).language;
-    let Some(owner) = owner(host) else {
-        tell(host, Error::World.message(l));
-        return Some(0);
-    };
     let words = invocation
         .arguments
         .iter()
@@ -576,6 +571,15 @@ pub(crate) fn command(
             _ => None,
         })
         .unwrap_or("");
+    run_local(host, words)
+}
+
+pub(crate) fn run_local(host: &mut dyn ClientHost, words: &str) -> Option<i32> {
+    let l = crate::public_chat::settings(host).language;
+    let Some(owner) = owner(host) else {
+        tell(host, Error::World.message(l));
+        return Some(0);
+    };
     if words.len() > 96 {
         tell(host, Error::Usage.message(l));
         return Some(0);

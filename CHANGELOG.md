@@ -1,5 +1,9 @@
 # История версий
 
+## 1.9.3
+
+- On Sunrise, add a localized Schematics tab with saved-placement selection, preview status, verification, capture tools and Map Art folders. The HUD shows the current selection's preview status.
+
 ## 1.9.2
 
 - On Sunrise, add an opt-in Map Art import from a local PNG or JPEG into a new 128 × 128 carpet `.litematic` draft. No blocks are placed and existing drafts are not overwritten.

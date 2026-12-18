@@ -1,7 +1,7 @@
-## DraimHorizon 1.9.2
+## DraimHorizon 1.9.3
 
-**Sunrise Map Art draft import.** Run `/horizonmapart folders` to prepare the dedicated import and draft folders. Put a PNG or JPEG in `config/draimhorizon/map-art-images`, then run `/horizonmapart generate <filename>`. Use a filename, not a path. The result is a new `mapart-<name>.litematic` in `config/draimhorizon/map-art-drafts`, with a 128 × 128 flat carpet design and its support blocks. Existing drafts are never overwritten. Use `/horizonmapart cancel` to stop an active import.
+**Sunrise Schematics tab.** Open J → Schematics to select a visible saved placement from the current server and dimension. A compact HUD shows its preview status while you play; select the same placement again to clear the preview and HUD without deleting the saved placement.
 
-The image must be at most 8 MiB, 4,096 pixels on either side, and 4,194,304 pixels total. Only single-image PNG and JPEG files are supported. This does not create an in-game Minecraft map, preview the full draft in the world, place blocks, or share files.
+Under Tools, check the selected preview, verify expected blocks in loaded chunks, mark the two capture corners at your current position, save the selection, or prepare the local Map Art folders. Results and any errors appear in local chat. Image conversion still takes an explicit `/horizonmapart generate <filename>` command. The new tab does not create placements from files, place blocks, or share schematics.
 
 Sunrise publication remains paused; no release upload or Discover functionality is enabled.

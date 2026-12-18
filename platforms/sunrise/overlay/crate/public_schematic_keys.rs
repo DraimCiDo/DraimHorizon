@@ -90,6 +90,42 @@ fn placement<'a>(s: &'a State, owner: (u128, u64), scope: &str) -> Option<&'a mo
     let p = s.places.list.get(s.places.active?)?;
     (p.visible && p.scope == scope).then_some(p)
 }
+#[derive(Clone, Debug)]
+pub(crate) struct MenuPlacement {
+    index: usize,
+    revision: u64,
+    pub(crate) value: model::Placement,
+    pub(crate) selected: bool,
+}
+fn menu_entries(s: &State, owner: (u128, u64), scope: &str) -> Option<Vec<MenuPlacement>> {
+    if s.owner != Some(owner) || !s.places.loaded || s.pending.is_some() {
+        return None;
+    }
+    Some(s.places.list.iter().enumerate().filter(|(_, p)| selectable(p, scope)).map(|(index, p)| {
+        MenuPlacement { index, revision: s.revision, value: p.clone(), selected: s.places.active == Some(index) }
+    }).collect())
+}
+fn selectable(p: &model::Placement, scope: &str) -> bool {
+    p.visible && p.scope == scope && crate::schematic::safe_filename(&p.file)
+}
+fn choose(s: &mut State, owner: (u128, u64), scope: &str, choice: &MenuPlacement) -> bool {
+    if s.owner != Some(owner) || !s.places.loaded || s.pending.is_some() || s.revision != choice.revision
+        || !s.places.list.get(choice.index).is_some_and(|p| p == &choice.value && selectable(p, scope))
+    {
+        return false;
+    }
+    s.places.active = (s.places.active != Some(choice.index)).then_some(choice.index);
+    s.revision = s.revision.wrapping_add(1);
+    true
+}
+pub(crate) fn menu_placements(owner: (u128, u64), scope: &str) -> Option<Vec<MenuPlacement>> {
+    state(|s| menu_entries(s, owner, scope))
+}
+pub(crate) fn choose_menu_placement(owner: (u128, u64), scope: &str, choice: &MenuPlacement) -> bool {
+    if !state(|s| choose(s, owner, scope, choice)) { return false; }
+    crate::public_schematic_ghost::retry();
+    true
+}
 pub fn command(host: &mut dyn ClientHost, invocation: &mod_api::CommandInvocation) -> Option<i32> {
     let args = invocation.arguments.iter().find_map(|arg| match &arg.value {
         mod_api::CommandArgumentValue::String(value) if arg.name == "args" => Some(value.as_str()), _ => None,
@@ -245,6 +281,43 @@ mod tests {
         assert_eq!(s.places.list, saved);
         assert_eq!(anchor(&s, (10, 8), "server#dim"), None);
     }
+    #[test]
+    fn menu_selects_only_displayed_current_safe_placements_and_can_clear() {
+        let owner = (10, 7);
+        let scope = "server#dim";
+        let mut places = sample();
+        places.active = None;
+        places.list[0].file = "house.litematic".into();
+        for (file, world, visible) in [
+            ("../other.litematic", scope, true), ("hidden.litematic", scope, false),
+            ("other.litematic", "other#dim", true),
+        ] {
+            places.list.push(model::Placement {
+                scope: world.into(), file: file.into(), origin: [0; 3], rotation: 0, visible,
+            });
+        }
+        let mut s = State { owner: Some(owner), places, ..State::default() };
+        let visible = menu_entries(&s, owner, scope).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert!(menu_entries(&s, (11, 7), scope).is_none());
+        let shown = &visible[0];
+        let saved = s.places.list.clone();
+        assert!(!choose(&mut s, (10, 8), scope, shown));
+        assert!(!choose(&mut s, owner, "other#dim", shown));
+        s.places.list[0].rotation = 1;
+        assert!(!choose(&mut s, owner, scope, shown));
+        s.places.list[0] = saved[0].clone();
+        assert!(choose(&mut s, owner, scope, shown));
+        assert!(!choose(&mut s, owner, scope, shown));
+        let current = menu_entries(&s, owner, scope).unwrap();
+        assert!(current[0].selected);
+        assert!(choose(&mut s, owner, scope, &current[0]));
+        assert_eq!(s.places.active, None);
+        assert_eq!(s.places.list, saved);
+        observe_owner(&mut s, Some((10, 8)), [false; 10]);
+        assert!(!choose(&mut s, owner, scope, &current[0]));
+    }
+
     #[test]
     fn movement_preserves_mirror_and_only_edits_the_selected_world() {
         let mut p = sample();

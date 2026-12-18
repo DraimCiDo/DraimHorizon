@@ -4,7 +4,7 @@ use crate::{
     client_host::RemoteSession,
     client_state,
     language::Language,
-    public_chat, public_chat_view, public_relay, public_translation_editor,
+    public_chat, public_chat_view, public_relay, public_schematic_panel as plans, public_translation_editor,
     relay_dispatch,
     ui_canvas::Ui,
     ui_style as style,
@@ -22,10 +22,10 @@ struct Stamp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tab { Friends, Requests, Find, Network, Chat, Helpers, Waypoints, MapClaims, Settings, Experiments, Teams }
+enum Tab { Friends, Requests, Find, Network, Chat, Helpers, Waypoints, MapClaims, Settings, Experiments, Teams, Schematics }
 
 impl Tab {
-    const ALL: [Self; 10] = [Self::Friends, Self::Requests, Self::Find, Self::Network, Self::Chat, Self::Helpers, Self::Waypoints, Self::MapClaims, Self::Experiments, Self::Teams];
+    const ALL: [Self; 11] = [Self::Friends, Self::Requests, Self::Find, Self::Network, Self::Chat, Self::Helpers, Self::Waypoints, Self::MapClaims, Self::Experiments, Self::Teams, Self::Schematics];
     fn label(self, l: Language) -> &'static str {
         match self {
             Self::Friends => l.text("Друзья", "Friends"),
@@ -39,6 +39,7 @@ impl Tab {
             Self::Settings => l.text("Настройки", "Settings"),
             Self::Experiments => l.text("Эксперименты", "Experiments"),
             Self::Teams => l.text("Команды SMP", "SMP Teams"),
+            Self::Schematics => l.text("Схемы", "Schematics"),
         }
     }
 }
@@ -78,6 +79,9 @@ enum Action {
     EditWaypoint(BoundWaypoint),
     Ore(crate::experimental::Preferences),
     Map(MapChange),
+    SchematicTools(bool),
+    SchematicSelect(plans::World, crate::public_schematic_keys::MenuPlacement),
+    SchematicTool(plans::World, plans::Tool),
     Click(crate::public_click::Choice, crate::public_click::Change),
 }
 
@@ -111,6 +115,7 @@ struct Snapshot {
     ore: Option<crate::experimental::Preferences>,
     ore_status: String,
     map: Option<MapSnapshot>,
+    schematics: Option<plans::Snapshot>,
 }
 
 struct Menu {
@@ -119,6 +124,7 @@ struct Menu {
     query: String,
     page: usize,
     search: bool,
+    schematic_tools: bool,
     suspended: bool,
     feedback: String,
     confirm: Option<BoundAction>,
@@ -129,7 +135,7 @@ struct Menu {
 
 impl Menu {
     fn new(scope: Option<String>) -> Self {
-        Self { scope, tab: Tab::Friends, query: String::new(), page: 0, search: false,
+        Self { scope, tab: Tab::Friends, query: String::new(), page: 0, search: false, schematic_tools: false,
             suspended: false, feedback: String::new(), confirm: None, waypoint_confirm: None, draft: None, hits: Vec::new() }
     }
     fn page_by(&mut self, step: isize) {
@@ -248,6 +254,7 @@ fn snapshot(host: &dyn ClientHost, tab: Tab) -> Snapshot {
     let waypoint_epoch = host.local_player().map(|p| p.entity().epoch().get());
     let ore = crate::public_ore::settings();
     let ore_status = crate::public_ore::status(language);
+    let schematics = (tab == Tab::Schematics).then(|| plans::snapshot(host)).flatten();
     let map = if tab == Tab::MapClaims {
         map_owner(host).map(|owner| {
             let prefs = crate::public_minimap::preferences(host);
@@ -319,7 +326,7 @@ fn snapshot(host: &dyn ClientHost, tab: Tab) -> Snapshot {
             own_code: if current { c.own_code.clone() } else { String::new() },
             connected: current && c.connected, auto: c.auto_relay, storage: current && c.party.is_some() && c.pins.is_some(),
             waypoints: current.then(|| c.waypoints.as_ref().map(|store| store.all(&c.scope).into_iter().cloned().collect())).flatten(),
-            settings, complete_roster, helpers, click, waypoint_epoch, ore, ore_status, map }
+            settings, complete_roster, helpers, click, waypoint_epoch, ore, ore_status, map, schematics }
     })
 }
 
@@ -378,7 +385,7 @@ fn paint(m: &mut Menu, s: &Snapshot, ui: &mut Ui<'_>, mouse: [f32; 2]) {
     let (left, inner, mut top) = if w >= 424.0 && height >= 252.0 {
         ui.rounded([x + 6.0, 34.0, 128.0, height - 48.0], 5.0, 0xff000000 | style::SURFACE);
         use style::Icon;
-        let icons = [Icon::People, Icon::Clock, Icon::Search, Icon::Signal, Icon::Chat, Icon::Shield, Icon::Pin, Icon::Map, Icon::Gauge, Icon::People];
+        let icons = [Icon::People, Icon::Clock, Icon::Search, Icon::Signal, Icon::Chat, Icon::Shield, Icon::Pin, Icon::Map, Icon::Gauge, Icon::People, Icon::FileBox];
         let step = ((height - 55.0) / Tab::ALL.len() as f32).min(24.0);
         for (i, (tab, icon)) in Tab::ALL.into_iter().zip(icons).enumerate() {
             let y = 40.0 + i as f32 * step;
@@ -394,10 +401,12 @@ fn paint(m: &mut Menu, s: &Snapshot, ui: &mut Ui<'_>, mouse: [f32; 2]) {
         ui.text(m.tab.label(l), [x + 146.0, 42.0], accent, 1.0);
         (x + 146.0, w - 160.0, 64.0)
     } else {
-        let tab_width = (w - 16.0) / 5.0;
+        let columns = Tab::ALL.len().div_ceil(2);
+        let tab_width = (w - 16.0) / columns as f32;
         for (i, tab) in Tab::ALL.into_iter().enumerate() {
-            let label = ui.clip(tab.label(l), tab_width - 10.0);
-            button(ui, &mut m.hits, [x + 8.0 + (i % 5) as f32 * tab_width, 32.0 + (i / 5) as f32 * 22.0, tab_width - 2.0, 18.0], &label, m.tab == tab, mouse, Some(Action::Tab(tab)));
+            let name = if tab == Tab::Schematics { l.text("Схемы", "Plans") } else { tab.label(l) };
+            let label = ui.clip(name, tab_width - 4.0);
+            button(ui, &mut m.hits, [x + 8.0 + (i % columns) as f32 * tab_width, 32.0 + (i / columns) as f32 * 22.0, tab_width - 2.0, 18.0], &label, m.tab == tab, mouse, Some(Action::Tab(tab)));
         }
         (x + 8.0, w - 16.0, 80.0)
     };
@@ -511,6 +520,8 @@ fn paint(m: &mut Menu, s: &Snapshot, ui: &mut Ui<'_>, mouse: [f32; 2]) {
         button(ui, &mut m.hits, [left, top, inner, 20.0], l.text("Повторить подключение", "Retry connection"), false, mouse, s.stamp.as_ref().map(|_| Action::Relay(true)));
         button(ui, &mut m.hits, [left, top + 24.0, inner, 20.0], l.text("Отключить relay", "Disconnect relay"), false, mouse, s.stamp.as_ref().map(|_| Action::Relay(false)));
         button(ui, &mut m.hits, [left, top + 48.0, inner, 20.0], &format!("{}: {}", l.text("Автоподключение", "Auto-connect"), on_off(l, s.auto)), s.auto, mouse, Some(Action::Auto(!s.auto)));
+    } else if m.tab == Tab::Schematics {
+        paint_schematics(m, s.schematics.as_ref(), ui, mouse, l, [left, top, inner, footer]);
     } else if m.tab == Tab::MapClaims {
         map_panel(m, s.map.as_ref(), ui, [left, top, inner, footer], l, mouse);
     } else if m.tab == Tab::Experiments {
@@ -583,6 +594,75 @@ fn paint(m: &mut Menu, s: &Snapshot, ui: &mut Ui<'_>, mouse: [f32; 2]) {
     if !m.feedback.is_empty() {
         ui.tooltip(&m.feedback, [left, height - 54.0]);
     }
+}
+
+fn paint_schematics(
+    m: &mut Menu, panel: Option<&plans::Snapshot>, ui: &mut Ui<'_>, mouse: [f32; 2],
+    l: Language, [left, top, inner, footer]: [f32; 4],
+) {
+    let Some(panel) = panel else {
+        ui.text(l.text("Войдите в мир.", "Join a world."), [left, top], style::MUTED, 1.0);
+        return;
+    };
+    let half = (inner - 4.0) * 0.5;
+    for (i, (name, tools)) in [(l.text("Размещения", "Placements"), false), (l.text("Инструменты", "Tools"), true)].into_iter().enumerate() {
+        button(ui, &mut m.hits, [left + i as f32 * (half + 4.0), top, half, 18.0], name,
+            m.schematic_tools == tools, mouse, Some(Action::SchematicTools(tools)));
+    }
+    let top = top + 22.0;
+    let rows = if m.schematic_tools {
+        let action = |tool| Some(Action::SchematicTool(panel.world.clone(), tool));
+        vec![
+            (l.text("Состояние проекции", "Preview status").into(), false, panel.selected.clone().and_then(|key| action(plans::Tool::Preview(key)))),
+            (l.text("Сверить выбранную схему", "Verify selected schematic").into(), false, panel.selected.clone().and_then(|key| action(plans::Tool::Verify(key)))),
+            (l.text("Первый угол здесь", "Set first corner here").into(), false, action(plans::Tool::FirstCorner)),
+            (l.text("Второй угол здесь", "Set second corner here").into(), false, action(plans::Tool::SecondCorner)),
+            (l.text("Сохранить выделение", "Save selection").into(), false, action(plans::Tool::Capture)),
+            (l.text("Папки для картин", "Map Art folders").into(), false, action(plans::Tool::MapArtFolders)),
+        ]
+    } else {
+        let Some(placements) = panel.placements.as_ref() else {
+            let message = if panel.world.has_placement_scope() {
+                l.text("Ожидаем список сохранённых схем.", "Waiting for saved placements.")
+            } else {
+                l.text("Размещения доступны на сервере.", "Saved placements are available on a server.")
+            };
+            ui.text(&ui.clip(message, inner), [left, top], style::MUTED, 1.0);
+            return;
+        };
+        if placements.is_empty() {
+            ui.text(&ui.clip(l.text("Нет видимых размещений в этом мире.", "No visible saved placements in this world."), inner), [left, top], style::MUTED, 1.0);
+            return;
+        }
+        placements.iter().map(|p| {
+            let [x, y, z] = p.value.origin;
+            let name = plans::label(&p.value.file);
+            (format!("{x}, {y}, {z} · {name}"), p.selected,
+                Some(Action::SchematicSelect(panel.world.clone(), p.clone())))
+        }).collect()
+    };
+    let capacity = ((footer - top) / 20.0).floor().max(1.0) as usize;
+    let pages = rows.len().div_ceil(capacity).max(1);
+    m.page = m.page.min(pages - 1);
+    for (i, (text, selected, action)) in rows.into_iter().skip(m.page * capacity).take(capacity).enumerate() {
+        let text = ui.clip(&text, inner - 10.0);
+        button(ui, &mut m.hits, [left, top + i as f32 * 20.0, inner, 18.0], &text, selected, mouse, action);
+    }
+    if pages > 1 {
+        button(ui, &mut m.hits, [left, footer, 30.0, 16.0], "", false, mouse,
+            (m.page > 0).then_some(Action::Page(-1)));
+        ui.icon(style::Icon::Back, [left + 10.0, footer + 3.0, 10.0, 10.0], style::TEXT);
+        ui.text(&format!("{}/{}", m.page + 1, pages), [left + 36.0, footer + 4.0], style::MUTED, 1.0);
+        button(ui, &mut m.hits, [left + inner - 30.0, footer, 30.0, 16.0], "", false, mouse,
+            (m.page + 1 < pages).then_some(Action::Page(1)));
+        ui.icon(style::Icon::Next, [left + inner - 20.0, footer + 3.0, 10.0, 10.0], style::TEXT);
+    }
+    let hint = if m.schematic_tools {
+        l.text("Картинка → черновик: /horizonmapart generate <имя файла>", "Image to draft: /horizonmapart generate <filename>")
+    } else {
+        l.text("Повторный выбор скрывает схему и её HUD.", "Select again to clear the placement and HUD.")
+    };
+    ui.text(&ui.clip(hint, inner), [left, footer + 18.0], style::MUTED, 1.0);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -885,8 +965,9 @@ pub fn pressed(host: &mut dyn ClientHost, screen: &ScreenView<'_>, button: i32) 
     if let Some(action) = draft_action { editor_action(&*host, action); return true; }
     let action = menu(|m| m.as_ref()?.hits.iter().find(|(r, _)| style::contains(*r, screen.mouse)).map(|(_, action)| action.clone()));
     let Some(action) = action else { return true; };
+    let mut notice = None;
     let result = match action {
-        Action::Tab(tab) => { menu(|m| if let Some(m) = m { m.tab = tab; m.page = 0; m.search = false; m.query.clear(); m.feedback.clear(); m.hits.clear(); }); Ok(()) }
+        Action::Tab(tab) => { menu(|m| if let Some(m) = m { m.tab = tab; m.page = 0; m.search = false; m.schematic_tools = false; m.query.clear(); m.feedback.clear(); m.hits.clear(); }); Ok(()) }
         Action::Page(step) => { menu(|m| if let Some(m) = m { m.page_by(step); }); Ok(()) }
         Action::Search => { menu(|m| if let Some(m) = m { m.search = true; }); Ok(()) }
         Action::Close => { reset(); host.mod_screen_close(ID); Ok(()) }
@@ -919,6 +1000,12 @@ pub fn pressed(host: &mut dyn ClientHost, screen: &ScreenView<'_>, button: i32) 
         Action::Click(expected, change) => crate::public_click::change(host, expected, change)
             .then_some(()).ok_or_else(|| public_chat::settings(host).language.text("Настройки изменились.", "Settings changed.").to_owned()),
         Action::Map(change) => change_map(&*host, change),
+        Action::SchematicTools(tools) => {
+            menu(|m| if let Some(m) = m { m.schematic_tools = tools; m.page = 0; });
+            Ok(())
+        }
+        Action::SchematicSelect(expected, choice) => plans::select(&*host, &expected, &choice),
+        Action::SchematicTool(expected, tool) => tool.run(host, &expected).map(|message| notice = Some(message)),
         Action::Setting(key, on) => save_preference(&*host, key, if on { "true" } else { "false" }),
         Action::Ore(prefs) => save_ore(&*host, prefs),
         Action::Language(language) => save_preference(&*host, "language", language.code()),
@@ -930,7 +1017,7 @@ pub fn pressed(host: &mut dyn ClientHost, screen: &ScreenView<'_>, button: i32) 
         }
     };
     menu(|m| if let Some(m) = m {
-        m.feedback = result.err().unwrap_or_default();
+        m.feedback = result.err().or(notice).unwrap_or_default();
         m.hits.clear();
     });
     true
@@ -1023,6 +1110,7 @@ mod tests {
                     ore: Some(crate::experimental::Preferences { allowed: true, ..Default::default() }), ore_status: "Ore highlight: off".into(),
                     map: Some(MapSnapshot { owner: MapOwner { account: 1, epoch: 1, dimension: "minecraft:overworld".into(), remote: Some(stamp.clone()) },
                         prefs: claim_map::Preferences::default(), enabled: false, visual: Some(visualization::Settings::default()) }),
+                    schematics: (tab == Tab::Schematics).then(plans::sample),
                 };
                 let mut canvas = Canvas::new(size);
                 let mut ui = Ui { canvas: &mut canvas, measure: &Font, prefs: style::Preferences::default() };
@@ -1036,13 +1124,43 @@ mod tests {
                 if matches!(tab, Tab::Chat | Tab::Settings) {
                     assert!(m.hits.iter().any(|(_, a)| matches!(a, Action::Language(next) if *next == language.other())));
                 }
-                if matches!(tab, Tab::Chat | Tab::Helpers | Tab::Waypoints | Tab::MapClaims | Tab::Settings | Tab::Experiments) {
+                if matches!(tab, Tab::Chat | Tab::Helpers | Tab::Waypoints | Tab::MapClaims | Tab::Settings | Tab::Experiments | Tab::Schematics) {
                     for (i, (a, _)) in m.hits.iter().enumerate() {
                         for (b, _) in m.hits.iter().skip(i + 1) {
                             assert!(a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0]
                                 || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1]);
                         }
                     }
+                }
+                if tab == Tab::Schematics {
+                    assert!(m.hits.iter().any(|(_, a)| matches!(a, Action::SchematicTools(true))));
+                    assert!(!m.hits.iter().any(|(_, a)| matches!(a, Action::SchematicSelect(..) | Action::SchematicTool(..))));
+                    m.schematic_tools = true;
+                    let mut controls = [0; 4];
+                    for page in 0..4 {
+                        m.page = page;
+                        paint(&mut m, &s, &mut ui, [0.0, 0.0]);
+                        for (i, (a, action)) in m.hits.iter().enumerate() {
+                            match action {
+                                Action::SchematicTool(_, plans::Tool::FirstCorner) => controls[0] += 1,
+                                Action::SchematicTool(_, plans::Tool::SecondCorner) => controls[1] += 1,
+                                Action::SchematicTool(_, plans::Tool::Capture) => controls[2] += 1,
+                                Action::SchematicTool(_, plans::Tool::MapArtFolders) => controls[3] += 1,
+                                Action::SchematicTool(_, _) => panic!("a tool without a selected placement"),
+                                _ => {}
+                            }
+                            assert!(a[0] >= 0.0 && a[1] >= 0.0 && a[0] + a[2] <= size[0] && a[1] + a[3] <= size[1]);
+                            for (b, _) in m.hits.iter().skip(i + 1) {
+                                assert!(a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0]
+                                    || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1]);
+                            }
+                        }
+                        if !m.hits.iter().any(|(_, a)| matches!(a, Action::Page(1))) { break; }
+                    }
+                    assert_eq!(controls, [1; 4]);
+                    s.schematics = None;
+                    paint(&mut m, &s, &mut ui, [0.0, 0.0]);
+                    assert!(!m.hits.iter().any(|(_, a)| matches!(a, Action::SchematicTool(..))));
                 }
                 if tab == Tab::MapClaims {
                     let mut controls = [0; 3];

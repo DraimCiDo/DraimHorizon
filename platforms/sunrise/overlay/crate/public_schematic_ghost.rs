@@ -420,8 +420,12 @@ pub(crate) fn submit(
 
 pub(crate) fn status(host: &mut dyn ClientHost) -> Option<i32> {
     let l = crate::public_chat::settings(host).language;
-    let key = selection(host);
-    let message = update(|p| match (&key, p.key == key, p.loaded.as_ref()) {
+    let message = status_text(selection(host).as_ref(), l);
+    let _ = host.chat_line(mod_api::Text::literal(message));
+    Some(1)
+}
+pub(crate) fn status_text(key: Option<&Key>, l: crate::language::Language) -> String {
+    update(|p| match (key, p.key.as_ref() == key, p.loaded.as_ref()) {
         (None, _, _) => l
             .text(
                 "Выберите видимое сохранённое размещение.",
@@ -449,9 +453,7 @@ pub(crate) fn status(host: &mut dyn ClientHost) -> Option<i32> {
             )
             .into(),
         _ => l.text("Читается схема…", "Reading schematic…").into(),
-    });
-    let _ = host.chat_line(mod_api::Text::literal(message));
-    Some(1)
+    })
 }
 
 #[cfg(test)]
