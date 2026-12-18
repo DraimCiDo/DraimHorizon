@@ -1,5 +1,15 @@
 # Sunrise local schematic verification
 
+On Sunrise Full, open **J → Schematics → Files** in a supported server world.
+Choose **Save at feet** next to a captured or imported .litematic in the mod's
+local schematics folder. The origin is the block occupied by your feet, rather
+than the capture location. The client checks the file and preview limits before
+adding and selecting a saved placement. Existing files and placements are kept.
+Click **Files** again to refresh after a capture. To rerun a saved preview after
+rejoining, choose it under **Placements**. Use **Tools → Verify selected
+schematic** to compare it. This new Files action is not available in Test Preview
+or an integrated single-player save.
+
 Select a visible saved placement with `/horizonschematic <number>`, then type
 `/horizonschematic verify`. The client reads the same local schematic used by the
 preview, applies the saved origin, mirror and rotation, and checks all layers

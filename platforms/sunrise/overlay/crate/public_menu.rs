@@ -80,6 +80,8 @@ enum Action {
     Ore(crate::experimental::Preferences),
     Map(MapChange),
     SchematicTools(bool),
+    SchematicFiles(plans::World),
+    SchematicCreate(plans::World, String),
     SchematicSelect(plans::World, crate::public_schematic_keys::MenuPlacement),
     SchematicTool(plans::World, plans::Tool),
     Click(crate::public_click::Choice, crate::public_click::Change),
@@ -125,6 +127,7 @@ struct Menu {
     page: usize,
     search: bool,
     schematic_tools: bool,
+    schematic_files: bool,
     suspended: bool,
     feedback: String,
     confirm: Option<BoundAction>,
@@ -135,7 +138,7 @@ struct Menu {
 
 impl Menu {
     fn new(scope: Option<String>) -> Self {
-        Self { scope, tab: Tab::Friends, query: String::new(), page: 0, search: false, schematic_tools: false,
+        Self { scope, tab: Tab::Friends, query: String::new(), page: 0, search: false, schematic_tools: false, schematic_files: false,
             suspended: false, feedback: String::new(), confirm: None, waypoint_confirm: None, draft: None, hits: Vec::new() }
     }
     fn page_by(&mut self, step: isize) {
@@ -604,13 +607,38 @@ fn paint_schematics(
         ui.text(l.text("Войдите в мир.", "Join a world."), [left, top], style::MUTED, 1.0);
         return;
     };
-    let half = (inner - 4.0) * 0.5;
+    let files_available = !crate::TEST_PREVIEW && panel.world.has_placement_scope();
+    let cols = if files_available { 3.0 } else { 2.0 };
+    let width = (inner - (cols - 1.0) * 4.0) / cols;
     for (i, (name, tools)) in [(l.text("Размещения", "Placements"), false), (l.text("Инструменты", "Tools"), true)].into_iter().enumerate() {
-        button(ui, &mut m.hits, [left + i as f32 * (half + 4.0), top, half, 18.0], name,
-            m.schematic_tools == tools, mouse, Some(Action::SchematicTools(tools)));
+        button(ui, &mut m.hits, [left + i as f32 * (width + 4.0), top, width, 18.0], name,
+            !m.schematic_files && m.schematic_tools == tools, mouse, Some(Action::SchematicTools(tools)));
+    }
+    if files_available {
+        button(ui, &mut m.hits, [left + 2.0 * (width + 4.0), top, width, 18.0],
+            l.text("Файлы", "Files"), m.schematic_files, mouse, Some(Action::SchematicFiles(panel.world.clone())));
     }
     let top = top + 22.0;
-    let rows = if m.schematic_tools {
+    let rows = if m.schematic_files && files_available {
+        match &panel.files {
+            plans::Files::Ready(files) if !files.is_empty() => files.iter().map(|file| (
+                format!("{} · {}", l.text("Разместить у ног", "Save at feet"), plans::label(file)),
+                false, Some(Action::SchematicCreate(panel.world.clone(), file.clone())),
+            )).collect(),
+            files => {
+                let text = match files {
+                    plans::Files::Idle => l.text("Нажмите «Файлы» для обновления.", "Click Files to refresh."),
+                    plans::Files::Loading => l.text("Читаю папку схем…", "Scanning the schematics folder…"),
+                    plans::Files::Failed => l.text("Папка недоступна или содержит больше 256 записей.",
+                        "The folder is unavailable or has more than 256 entries."),
+                    plans::Files::Ready(_) => l.text("Нет локальных .litematic. Сохраните выделение или добавьте файл в папку schematics.",
+                        "No local .litematic files. Save a selection or add the file to the schematics folder."),
+                };
+                ui.text(&ui.clip(text, inner), [left, top], style::MUTED, 1.0);
+                return;
+            }
+        }
+    } else if m.schematic_tools {
         let action = |tool| Some(Action::SchematicTool(panel.world.clone(), tool));
         vec![
             (l.text("Состояние проекции", "Preview status").into(), false, panel.selected.clone().and_then(|key| action(plans::Tool::Preview(key)))),
@@ -657,7 +685,10 @@ fn paint_schematics(
             (m.page + 1 < pages).then_some(Action::Page(1)));
         ui.icon(style::Icon::Next, [left + inner - 20.0, footer + 3.0, 10.0, 10.0], style::TEXT);
     }
-    let hint = if m.schematic_tools {
+    let hint = if m.schematic_files && files_available {
+        l.text("Сохранить проекцию, не ставя блоки. Нажмите «Файлы» для обновления.",
+            "Save a preview without placing blocks. Click Files to refresh.")
+    } else if m.schematic_tools {
         l.text("Картинка → черновик: /horizonmapart generate <имя файла>", "Image to draft: /horizonmapart generate <filename>")
     } else {
         l.text("Повторный выбор скрывает схему и её HUD.", "Select again to clear the placement and HUD.")
@@ -967,7 +998,7 @@ pub fn pressed(host: &mut dyn ClientHost, screen: &ScreenView<'_>, button: i32) 
     let Some(action) = action else { return true; };
     let mut notice = None;
     let result = match action {
-        Action::Tab(tab) => { menu(|m| if let Some(m) = m { m.tab = tab; m.page = 0; m.search = false; m.schematic_tools = false; m.query.clear(); m.feedback.clear(); m.hits.clear(); }); Ok(()) }
+        Action::Tab(tab) => { menu(|m| if let Some(m) = m { m.tab = tab; m.page = 0; m.search = false; m.schematic_tools = false; m.schematic_files = false; m.query.clear(); m.feedback.clear(); m.hits.clear(); }); Ok(()) }
         Action::Page(step) => { menu(|m| if let Some(m) = m { m.page_by(step); }); Ok(()) }
         Action::Search => { menu(|m| if let Some(m) = m { m.search = true; }); Ok(()) }
         Action::Close => { reset(); host.mod_screen_close(ID); Ok(()) }
@@ -1001,9 +1032,15 @@ pub fn pressed(host: &mut dyn ClientHost, screen: &ScreenView<'_>, button: i32) 
             .then_some(()).ok_or_else(|| public_chat::settings(host).language.text("Настройки изменились.", "Settings changed.").to_owned()),
         Action::Map(change) => change_map(&*host, change),
         Action::SchematicTools(tools) => {
-            menu(|m| if let Some(m) = m { m.schematic_tools = tools; m.page = 0; });
+            menu(|m| if let Some(m) = m { m.schematic_tools = tools; m.schematic_files = false; m.page = 0; });
             Ok(())
         }
+        Action::SchematicFiles(expected) => {
+            menu(|m| if let Some(m) = m { m.schematic_tools = false; m.schematic_files = true; m.page = 0; });
+            plans::scan_files(&*host, &expected)
+        }
+        Action::SchematicCreate(expected, file) => plans::create(&*host, &expected, &file)
+            .map(|message| notice = Some(message)),
         Action::SchematicSelect(expected, choice) => plans::select(&*host, &expected, &choice),
         Action::SchematicTool(expected, tool) => tool.run(host, &expected).map(|message| notice = Some(message)),
         Action::Setting(key, on) => save_preference(&*host, key, if on { "true" } else { "false" }),
@@ -1158,6 +1195,14 @@ mod tests {
                         if !m.hits.iter().any(|(_, a)| matches!(a, Action::Page(1))) { break; }
                     }
                     assert_eq!(controls, [1; 4]);
+                    m.schematic_tools = false;
+                    m.schematic_files = true;
+                    m.page = 0;
+                    s.schematics.as_mut().unwrap().files = plans::Files::Ready(vec!["fixture.litematic".into()]);
+                    paint(&mut m, &s, &mut ui, [0.0, 0.0]);
+                    assert_eq!(m.hits.iter().filter(|(_, action)| matches!(action,
+                        Action::SchematicCreate(_, name) if name == "fixture.litematic")).count(),
+                        usize::from(!crate::TEST_PREVIEW));
                     s.schematics = None;
                     paint(&mut m, &s, &mut ui, [0.0, 0.0]);
                     assert!(!m.hits.iter().any(|(_, a)| matches!(a, Action::SchematicTool(..))));

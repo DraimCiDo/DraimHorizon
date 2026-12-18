@@ -1,5 +1,9 @@
 # История версий
 
+## 1.9.6
+
+- On Sunrise Full, use J → Schematics → Files to save and select a placement at your feet from an existing local .litematic. The file is validated before saving; existing files and placements are kept, and no blocks are placed.
+
 ## 1.9.5
 
 - Run the pull-request Sunrise SDK check for the Full package only. The Test Preview profile and its release workflow are unchanged.

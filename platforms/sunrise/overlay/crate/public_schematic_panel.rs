@@ -9,6 +9,7 @@ use crate::{
     ui_style::{self as style, Icon},
 };
 use mod_api::{ClientHost, DrawContext, HudMode, LevelRef};
+use std::sync::{Mutex, mpsc};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct World {
@@ -53,6 +54,7 @@ pub(crate) struct Snapshot {
     pub(crate) world: World,
     pub(crate) placements: Option<Vec<MenuPlacement>>,
     pub(crate) selected: Option<Key>,
+    pub(crate) files: Files,
 }
 fn visible_selection(host: &dyn ClientHost) -> Option<Key> {
     ghost::selection(host).filter(|key| crate::schematic::safe_filename(&key.placement.file))
@@ -62,11 +64,82 @@ pub(crate) fn snapshot(host: &dyn ClientHost) -> Option<Snapshot> {
     let placements = world
         .placement_scope()
         .and_then(|scope| keys::menu_placements(world.owner, &scope));
+    let files = local_files(&world);
     Some(Snapshot {
         world,
         placements,
+        files,
         selected: visible_selection(host),
     })
+}
+#[derive(Clone, Default)]
+pub(crate) enum Files {
+    #[default]
+    Idle,
+    Loading,
+    Ready(Vec<String>),
+    Failed,
+}
+type Scan = mpsc::Receiver<Result<Vec<String>, ghost::Failure>>;
+#[derive(Default)]
+struct Catalog {
+    pending: Option<(World, Scan)>,
+    result: Option<(World, Files)>,
+}
+static CATALOG: Mutex<Catalog> = Mutex::new(Catalog { pending: None, result: None });
+fn catalog<T>(f: impl FnOnce(&mut Catalog) -> T) -> T {
+    f(&mut CATALOG.lock().unwrap_or_else(|e| e.into_inner()))
+}
+fn local_files(world: &World) -> Files {
+    catalog(|c| {
+        if let Some((owner, rx)) = &c.pending {
+            match rx.try_recv() {
+                Ok(result) => {
+                    c.result = Some((owner.clone(), result.map_or(Files::Failed, Files::Ready)));
+                    c.pending = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    c.result = Some((owner.clone(), Files::Failed));
+                    c.pending = None;
+                }
+                Err(mpsc::TryRecvError::Empty) if owner == world => return Files::Loading,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        c.result.as_ref().filter(|(owner, _)| owner == world)
+            .map_or(Files::Idle, |(_, files)| files.clone())
+    })
+}
+pub(crate) fn scan_files(host: &dyn ClientHost, expected: &World) -> Result<(), String> {
+    let l = public_chat::settings(host).language;
+    if crate::TEST_PREVIEW || !expected.has_placement_scope() || world(host).as_ref() != Some(expected) {
+        return Err(changed(l));
+    }
+    let _ = local_files(expected);
+    let dir = ghost::directory(host);
+    catalog(|c| {
+        if c.pending.is_some() {
+            return Err(l.text("Папка уже проверяется.", "Scanning the folder already.").into());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("sunrise-schematic-files".into()).spawn(move || {
+            let _ = tx.send(ghost::litematic_names(&dir));
+        }).map_err(|_| l.text("Не удалось прочитать список файлов.", "Could not read the file list."))?;
+        c.result = None;
+        c.pending = Some((expected.clone(), rx));
+        Ok(())
+    })
+}
+pub(crate) fn create(host: &dyn ClientHost, expected: &World, file: &str) -> Result<String, String> {
+    let l = public_chat::settings(host).language;
+    if crate::TEST_PREVIEW || !expected.has_placement_scope() || world(host).as_ref() != Some(expected)
+        || !matches!(local_files(expected), Files::Ready(files) if files.iter().any(|name| name == file))
+    {
+        return Err(changed(l));
+    }
+    keys::create_menu_placement(host, file)?;
+    Ok(l.text("Проверяю файл перед сохранением. Результат будет в чате.",
+        "Checking the file before saving. The result will appear in chat.").to_owned())
 }
 pub(crate) fn label(file: &str) -> String {
     file.chars()
@@ -206,6 +279,7 @@ pub(crate) fn sample() -> Snapshot {
             local: false,
         },
         placements: Some(Vec::new()),
+        files: Files::Idle,
         selected: None,
     }
 }

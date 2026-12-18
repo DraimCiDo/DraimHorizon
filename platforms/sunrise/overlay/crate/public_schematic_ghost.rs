@@ -162,6 +162,63 @@ pub(crate) fn read_all(
     prepare(blueprint, placement, (LayerMode::All, 0), max_blocks)
 }
 
+const MAX_LOCAL_FILES: usize = 256;
+
+pub(crate) fn litematic_name(file: &str) -> bool {
+    schematic::safe_filename(file) && file.to_ascii_lowercase().ends_with(".litematic")
+}
+
+fn schematic_directory(directory: &Path) -> Result<Option<PathBuf>, Failure> {
+    let candidate = directory.join("schematics");
+    match fs::symlink_metadata(&candidate) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err(Failure::File),
+    }
+    let root = directory.canonicalize().map_err(|_| Failure::File)?;
+    let schematics = candidate.canonicalize().map_err(|_| Failure::File)?;
+    if schematics.parent() != Some(&root) {
+        return Err(Failure::File);
+    }
+    Ok(Some(schematics))
+}
+
+/// Only list ordinary suitable files in this instance's established local folder.
+pub(crate) fn litematic_names(directory: &Path) -> Result<Vec<String>, Failure> {
+    let Some(schematics) = schematic_directory(directory)? else {
+        return Ok(Vec::new());
+    };
+    let mut names = Vec::new();
+    for (index, entry) in fs::read_dir(schematics).map_err(|_| Failure::File)?.enumerate() {
+        if index == MAX_LOCAL_FILES {
+            return Err(Failure::TooLarge);
+        }
+        let entry = entry.map_err(|_| Failure::File)?;
+        if let Ok(name) = entry.file_name().into_string()
+            && litematic_name(&name)
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
+/// Use the same decoder, read limits and transform as the preview. Neither source blocks
+/// nor NBT payloads are copied into placement settings.
+pub(crate) fn validate_new_litematic(directory: &Path, placement: &Placement) -> Result<(), Failure> {
+    if !litematic_name(&placement.file) {
+        return Err(Failure::File);
+    }
+    let _ = schematic_directory(directory)?.ok_or(Failure::File)?;
+    let (blueprint, _) = read_blueprint(directory, placement)?;
+    if blueprint.format != "litematic" || blueprint.blocks.is_empty() {
+        return Err(Failure::Invalid);
+    }
+    prepare(blueprint, placement, (LayerMode::All, 0), MAX_SHAPE).map(|_| ())
+}
+
 fn read_blueprint(
     directory: &Path,
     placement: &Placement,
@@ -468,6 +525,44 @@ mod tests {
             visible: true,
         }
     }
+    #[test]
+    fn capture_format_is_listed_and_can_start_a_bounded_preview() {
+        let root = std::env::temp_dir().join(format!(
+            "sunrise-local-litematic-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        fs::create_dir_all(root.join("schematics")).unwrap();
+        let data = root.join("schematics");
+        use crate::writer::{Metadata, Region, State};
+        let mut region = Region::new("One", [0; 3], [1; 3]).unwrap();
+        region.set(0, 0, 0, &State { name: "minecraft:stone".into(), properties: BTreeMap::new() });
+        let bytes = crate::writer::write(
+            &Metadata { name: "Fixture".into(), author: "".into(), description: "".into(),
+                data_version: 3953, time_ms: 0 },
+            &[region],
+        );
+        fs::write(data.join("test.LITEMATIC"), &bytes).unwrap();
+        fs::write(data.join("corrupt.litematic"), [1, 2, 3]).unwrap();
+        fs::write(data.join("other.nbt"), &bytes).unwrap();
+        fs::create_dir(data.join("directory.litematic")).unwrap();
+        fs::write(root.join("outside.litematic"), &bytes).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("outside.litematic"), data.join("escape.litematic")).unwrap();
+
+        assert_eq!(litematic_names(&root).unwrap(), ["corrupt.litematic", "test.LITEMATIC"]);
+        let mut p = placement();
+        p.file = "test.LITEMATIC".into();
+        assert_eq!(validate_new_litematic(&root, &p), Ok(()));
+        assert_eq!(read_all(&root, &p, MAX_SHAPE).unwrap().cells[0].0, p.origin);
+        p.file = "corrupt.litematic".into();
+        assert_eq!(validate_new_litematic(&root, &p), Err(Failure::Invalid));
+        p.file = "escape.litematic".into();
+        assert_eq!(validate_new_litematic(&root, &p), Err(Failure::File));
+        p.file = "../outside.litematic".into();
+        assert_eq!(validate_new_litematic(&root, &p), Err(Failure::File));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn shape_uses_transformed_block_properties_and_existing_layer_preference() {
         let blueprint = schematic::Blueprint {
