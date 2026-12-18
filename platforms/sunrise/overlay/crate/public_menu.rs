@@ -164,6 +164,32 @@ fn open_at(host: &mut dyn ClientHost, tab: Tab) -> Option<i32> {
     } else { None }
 }
 
+pub(crate) fn edit_waypoint_from_map(
+    host: &dyn ClientHost,
+    owner: crate::public_waypoint_editor::Owner,
+    original: crate::waypoints::Waypoint,
+) -> bool {
+    let actual = crate::public_waypoint_editor::owner(host);
+    if host.mod_screen() != Some(ID) || actual.as_ref() != Some(&owner)
+        || public_translation_editor::is_open()
+    {
+        return false;
+    }
+    let draft = crate::public_waypoint_editor::Draft::new(
+        owner, Some(original), String::new(), [0.0; 3], String::new(),
+    );
+    let valid = client_state::state(|c| {
+        c.scope == draft.owner.scope && c.started == draft.owner.started
+            && c.waypoints.as_ref().is_some_and(|store| draft.current(actual.as_ref(), store))
+    });
+    if !valid {
+        return false;
+    }
+    let scope = public_chat::session_scope(host);
+    menu(|m| *m = Some(Menu { tab: Tab::Waypoints, draft: Some(draft), ..Menu::new(scope) }));
+    true
+}
+
 pub fn tick(host: &mut dyn ClientHost) {
     let clicked = host.mod_key_mapping(ID, "menu").ok()
         .and_then(|key| key.consume_click(host).ok()).unwrap_or(false);

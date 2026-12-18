@@ -1,5 +1,9 @@
 # История версий
 
+## 1.5.0
+
+- On Sunrise, right-click a visible waypoint on the explored map to open the existing editor. Overlapping markers must be separated by zooming before they can be selected.
+
 ## 1.4.2
 
 - Show Horizon SMP nearby chat (`[Nearby] name: text`) as player messages with incoming translation, and translate only the text of a typed `/pc` message.
