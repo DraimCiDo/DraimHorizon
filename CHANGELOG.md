@@ -1,5 +1,10 @@
 # История версий
 
+## 1.9.9
+
+- On Sunrise Full, keep the read-only auction catalogue when players use SMP's numbered spectral page arrows. The adjacent page and its exact return arrow must both match.
+- On Sunrise Full, show localized cosmetic Mod and Admin labels on supported Horizon SMP live chat, whisper, join, leave and death messages. Roles are not used as identity or permissions.
+
 ## 1.9.8
 
 - On Sunrise Full, keep the read-only auction catalogue on pages opened by verified manual Next or Previous clicks. Each page is read separately, and the mod never navigates, reviews or trades from a followed page.

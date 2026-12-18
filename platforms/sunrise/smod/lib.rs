@@ -153,7 +153,7 @@ impl Hooks for Mod {
         host: &mut dyn ClientHost,
         event: &mut ClientChatReceivedEvent<'_>,
     ) -> mod_api::Flow {
-        if public_chat::received(&*host, event.system, event.overlay, event.message) {
+        if public_chat::received(&*host, event) {
             mod_api::Flow::Cancel
         } else {
             mod_api::Flow::Continue

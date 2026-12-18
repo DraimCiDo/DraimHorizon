@@ -64,6 +64,12 @@ enum Arrow {
     Next,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrowLayout {
+    Plain,
+    Numbered,
+}
+
 impl Arrow {
     fn slot(self) -> usize {
         match self {
@@ -86,12 +92,33 @@ impl Arrow {
             Self::Next => Self::Previous,
         }
     }
+
+    fn layout(self, item: &str, title: &str, count: u32, destination: u32) -> Option<ArrowLayout> {
+        let (en, ru) = match self {
+            Self::Previous => ("Previous page", "Предыдущая страница"),
+            Self::Next => ("Next page", "Следующая страница"),
+        };
+        match item {
+            "minecraft:arrow" if title == en || title == ru => Some(ArrowLayout::Plain),
+            "minecraft:spectral_arrow"
+                if count == 1
+                    && title
+                        .strip_prefix(en)
+                        .and_then(|suffix| suffix.strip_prefix(" · "))
+                        .is_some_and(|number| number == destination.to_string()) =>
+            {
+                Some(ArrowLayout::Numbered)
+            }
+            _ => None,
+        }
+    }
 }
 
 struct Route {
     source: Container,
     expected: (u32, u32),
     reverse: Arrow,
+    layout: ArrowLayout,
     at: Instant,
 }
 
@@ -107,6 +134,10 @@ impl Route {
             && target.menu != self.source.menu
             && target.kind == Kind::Auction
             && auction_page(&target.title) == Some(self.expected)
+    }
+
+    fn return_arrow(&self) -> Option<(Arrow, ArrowLayout, u32)> {
+        auction_page(&self.source.title).map(|(page, _)| (self.reverse, self.layout, page))
     }
 }
 
@@ -388,18 +419,19 @@ fn activate(host: &dyn ClientHost, screen: &ScreenView<'_>) -> Option<Container>
         Some(Navigation::Candidate(route, bound))
             if bound == &container && route.accepts(bound, now) =>
         {
-            Some(route.reverse)
+            route.return_arrow()
         }
         _ => None,
     });
-    let verified = reverse.is_some_and(|arrow| {
+    let verified = reverse.is_some_and(|(arrow, layout, page)| {
         container.menu.state_id(host).is_some_and(|revision| {
             container
                 .menu
                 .slot_kinds(host)
                 .is_some_and(|kinds| top_slots(&kinds))
                 && identified(host, &container)
-                && arrow_stack(host, container.menu, arrow).is_some()
+                && arrow_stack(host, container.menu, arrow, page)
+                    .is_some_and(|(_, seen)| seen == layout)
                 && catalogue_current(host, screen, &container, revision)
         })
     });
@@ -470,14 +502,16 @@ fn identified(host: &dyn ClientHost, window: &Container) -> bool {
     }
 }
 
-fn arrow_stack(host: &dyn ClientHost, menu: MenuRef, arrow: Arrow) -> Option<ItemStack> {
+fn arrow_stack(
+    host: &dyn ClientHost,
+    menu: MenuRef,
+    arrow: Arrow,
+    destination: u32,
+) -> Option<(ItemStack, ArrowLayout)> {
     let stack = menu.slot(host, arrow.slot())??;
     let title = name(host, &stack)?;
-    let named = match arrow {
-        Arrow::Previous => matches!(title.as_str(), "Previous page" | "Предыдущая страница"),
-        Arrow::Next => matches!(title.as_str(), "Next page" | "Следующая страница"),
-    };
-    (named && stack.item().id(host) == Some("minecraft:arrow")).then_some(stack)
+    let layout = arrow.layout(stack.item().id(host)?, &title, stack.count(), destination)?;
+    Some((stack, layout))
 }
 
 fn hovered_slot(rects: &[Option<[f32; 4]>], cursor: [f32; 2]) -> Option<usize> {
@@ -732,7 +766,7 @@ pub fn page_pressed(
     else {
         return;
     };
-    let Some(stack) = arrow_stack(host, window.menu, arrow) else {
+    let Some((stack, layout)) = arrow_stack(host, window.menu, arrow, expected.0) else {
         return;
     };
     if window.menu.quick_craft_slot_count(host).is_some()
@@ -752,6 +786,7 @@ pub fn page_pressed(
                     source: window,
                     expected,
                     reverse: arrow.reverse(),
+                    layout,
                     at: Instant::now(),
                 },
                 arrow,
@@ -1360,8 +1395,62 @@ mod tests {
                 .destination(auction_page(&source.title).unwrap())
                 .unwrap(),
             reverse: Arrow::Previous,
+            layout: ArrowLayout::Numbered,
             at: now,
         }
+    }
+
+    #[test]
+    fn verifies_exact_live_spectral_arrows_and_preserves_legacy_arrows() {
+        let current = auction_page("Auction House · 2/5 0c").unwrap();
+        let live_arrows = [
+            (Arrow::Previous, 47, "Previous page · 1"),
+            (Arrow::Next, 51, "Next page · 3"),
+        ];
+        for (arrow, slot, title) in live_arrows {
+            let (page, _) = arrow.destination(current).unwrap();
+            assert_eq!(arrow.slot(), slot);
+            assert!(
+                arrow.layout("minecraft:spectral_arrow", title, 1, page)
+                    == Some(ArrowLayout::Numbered)
+            );
+            assert!(
+                arrow
+                    .reverse()
+                    .layout("minecraft:spectral_arrow", title, 1, page)
+                    .is_none()
+            );
+            assert!(arrow.layout("minecraft:arrow", title, 1, page).is_none());
+        }
+        for title in [
+            "Next page · 9",
+            "Next page · 2",
+            "Next page · +3",
+            "Next page · 03",
+            "Next page · 3 extra",
+            "Next page",
+        ] {
+            assert!(
+                Arrow::Next
+                    .layout("minecraft:spectral_arrow", title, 1, 3)
+                    .is_none(),
+                "{title}"
+            );
+        }
+        assert!(
+            Arrow::Next
+                .layout("minecraft:spectral_arrow", "Next page · 3", 2, 3)
+                .is_none()
+        );
+        assert!(
+            Arrow::Next.layout("minecraft:arrow", "Next page", 1, 3) == Some(ArrowLayout::Plain)
+        );
+        assert!(
+            Arrow::Previous.layout("minecraft:arrow", "Предыдущая страница", 1, 1)
+                == Some(ArrowLayout::Plain)
+        );
+        assert!(Arrow::Previous.destination((1, 5)).is_none());
+        assert!(Arrow::Next.destination((5, 5)).is_none());
     }
 
     #[test]
@@ -1384,15 +1473,33 @@ mod tests {
             }),
             ..State::default()
         };
-        state.await_page(forward(&first, now), true);
+        let route = forward(&first, now);
+        let (reverse, layout, source_page) = route.return_arrow().unwrap();
+        assert_eq!(source_page, 1);
+        assert!(
+            reverse.layout(
+                "minecraft:spectral_arrow",
+                "Previous page · 2",
+                1,
+                source_page
+            ) != Some(layout)
+        );
+        assert!(reverse.layout("minecraft:arrow", "Previous page", 1, source_page) != Some(layout));
+        state.await_page(route, true);
         assert!(state.catalogue.is_none() && state.review_sent.is_none());
         assert!(matches!(state.review_press, Some(None)));
         state.opened_packet(Some(&first.session), now);
         state.initialized(Some(second.clone()), now);
         assert!(state.activate(second.clone(), now, false).is_none());
         assert!(state.catalogue.is_none());
+        let verified = reverse.layout(
+            "minecraft:spectral_arrow",
+            "Previous page · 1",
+            1,
+            source_page,
+        ) == Some(layout);
         assert_eq!(
-            state.activate(second.clone(), now, true),
+            state.activate(second.clone(), now, verified),
             Some(second.clone())
         );
         assert!(state.catalogue_only);

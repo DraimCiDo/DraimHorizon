@@ -1,11 +1,14 @@
-## DraimHorizon 1.9.8
+## DraimHorizon 1.9.9
 
-**Read-only auction pagination in Sunrise Full.** Open the auction by typing
-`/ah`, then use the server's own Next or Previous arrow. The catalogue follows
-an immediate, verified in-place page replacement and reads the new page from
-scratch. It does not open listings, buy, sell or turn pages. If the server closes
-the inventory first or the replacement cannot be verified, reopen `/ah` to
-restore the catalogue on the initial page.
+**Horizon SMP compatibility in Sunrise Full.** On the auction screen opened
+with `/ah`, the read-only catalogue now recognizes the server's numbered
+spectral page arrows. The next page must be the one selected manually, and its
+reverse arrow must point back to the original page. Following it never opens
+a listing or performs a trade.
 
-Horizon behavior, the Test Preview profile and publication workflows are unchanged.
-Sunrise publishing and Discover remain paused.
+Live SMP messages in supported chat, whisper, join, leave and death formats
+can display a localized Mod or Admin label. The label is cosmetic, does not
+grant trust or permissions, and is not restored from chat history.
+
+The Test Preview profile, Horizon runtime behavior and publication workflows
+are unchanged. Sunrise publishing and Discover remain paused.
