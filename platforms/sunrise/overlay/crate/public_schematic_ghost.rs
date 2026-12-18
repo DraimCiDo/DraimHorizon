@@ -10,12 +10,16 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::Read,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
 };
 
 const MAX_COMPRESSED: usize = 8 * 1024 * 1024;
 const MAX_SHAPE: usize = 4096;
+const DRAFT_WIDTH: usize = 128;
+const DRAFT_ROWS: usize = DRAFT_WIDTH + 1;
+const DRAFT_BLOCKS: usize = DRAFT_WIDTH * 2 * DRAFT_ROWS;
 const MAX_INSTANCES: usize = 256;
 const MAX_WORLD_READS: usize = 512;
 const RESOLVE_PER_TICK: usize = 48;
@@ -34,6 +38,7 @@ pub(crate) struct Key {
 pub(crate) struct Shape {
     pub(crate) cells: Vec<Cell>,
     pub(crate) palette: Vec<String>,
+    sections: Vec<([i32; 3], Range<usize>)>,
 }
 
 #[derive(Default)]
@@ -159,7 +164,7 @@ fn serialized(state: &schematic::BlockState) -> String {
 fn read_shapes(directory: &Path, placement: &Placement) -> Result<Shape, Failure> {
     let (blueprint, directory) = read_blueprint(directory, placement)?;
     let layers = read_layers(&directory.join("schematic_layers"))?;
-    prepare(blueprint, placement, layers, MAX_SHAPE)
+    prepare_preview(blueprint, placement, layers)
 }
 
 /// Verification deliberately ignores the visual layer preference.
@@ -199,7 +204,10 @@ pub(crate) fn litematic_names(directory: &Path) -> Result<Vec<String>, Failure> 
         return Ok(Vec::new());
     };
     let mut names = Vec::new();
-    for (index, entry) in fs::read_dir(schematics).map_err(|_| Failure::File)?.enumerate() {
+    for (index, entry) in fs::read_dir(schematics)
+        .map_err(|_| Failure::File)?
+        .enumerate()
+    {
         if index == MAX_LOCAL_FILES {
             return Err(Failure::TooLarge);
         }
@@ -217,7 +225,10 @@ pub(crate) fn litematic_names(directory: &Path) -> Result<Vec<String>, Failure> 
 
 /// Use the same decoder, read limits and transform as the preview. Neither source blocks
 /// nor NBT payloads are copied into placement settings.
-pub(crate) fn validate_new_litematic(directory: &Path, placement: &Placement) -> Result<(), Failure> {
+pub(crate) fn validate_new_litematic(
+    directory: &Path,
+    placement: &Placement,
+) -> Result<(), Failure> {
     if !litematic_name(&placement.file) {
         return Err(Failure::File);
     }
@@ -226,7 +237,7 @@ pub(crate) fn validate_new_litematic(directory: &Path, placement: &Placement) ->
     if blueprint.format != "litematic" || blueprint.blocks.is_empty() {
         return Err(Failure::Invalid);
     }
-    prepare(blueprint, placement, (LayerMode::All, 0), MAX_SHAPE).map(|_| ())
+    prepare_preview(blueprint, placement, (LayerMode::All, 0)).map(|_| ())
 }
 
 fn read_blueprint(
@@ -285,6 +296,59 @@ fn read_layers(path: &Path) -> Result<(LayerMode, i32), Failure> {
     }
 }
 
+fn map_art_draft(file: &str, shape: &schematic::Blueprint) -> bool {
+    let Some(stem) = file
+        .strip_prefix("mapart-")
+        .and_then(|name| name.strip_suffix(".litematic"))
+    else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem.len() <= 48
+        && stem
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        && shape.format == "litematic"
+        && shape.ignored_data == 0
+        && shape.blocks.len() == DRAFT_BLOCKS
+        && shape.blocks.iter().enumerate().all(|(i, (at, block))| {
+            let x = (i / (2 * DRAFT_ROWS)) as i32;
+            let y = (i / DRAFT_ROWS % 2) as i32;
+            let z = (i % DRAFT_ROWS) as i32 - 1;
+            *at == [x, y, z]
+                && block.properties.is_empty()
+                && if y == 0 || z == -1 {
+                    block.name == "minecraft:cobblestone"
+                } else {
+                    block
+                        .name
+                        .strip_prefix("minecraft:")
+                        .and_then(|name| name.strip_suffix("_carpet"))
+                        .is_some_and(|dye| crate::map_art::DYES.contains(&dye))
+                }
+        })
+}
+
+fn prepare_preview(
+    shape: schematic::Blueprint,
+    placement: &Placement,
+    layers: (LayerMode, i32),
+) -> Result<Shape, Failure> {
+    let draft = !crate::TEST_PREVIEW
+        && shape.blocks.len() > MAX_SHAPE
+        && map_art_draft(&placement.file, &shape);
+    let mut shape = prepare(
+        shape,
+        placement,
+        layers,
+        if draft { DRAFT_BLOCKS } else { MAX_SHAPE },
+    )?;
+    if draft {
+        shape.build_index();
+    }
+    Ok(shape)
+}
+
 fn prepare(
     shape: schematic::Blueprint,
     placement: &Placement,
@@ -312,7 +376,64 @@ fn prepare(
             (p, idx)
         })
         .collect();
-    Ok(Shape { cells, palette })
+    Ok(Shape {
+        cells,
+        palette,
+        sections: Vec::new(),
+    })
+}
+
+fn section_at(at: [i32; 3]) -> [i32; 3] {
+    at.map(|n| n.div_euclid(16) * 16)
+}
+
+fn section_near(origin: [i32; 3], camera: [f64; 3]) -> bool {
+    let distance = (0..3)
+        .map(|axis| {
+            let lower = f64::from(origin[axis]) + 0.5;
+            let c = camera[axis];
+            (c - c.clamp(lower, lower + 15.0)).powi(2)
+        })
+        .sum::<f64>();
+    distance <= RANGE_SQUARED
+}
+
+impl Shape {
+    fn build_index(&mut self) {
+        self.cells.sort_by_key(|(at, _)| section_at(*at));
+        for (i, (at, _)) in self.cells.iter().enumerate() {
+            let origin = section_at(*at);
+            if let Some((_, span)) = self.sections.last_mut().filter(|(key, _)| *key == origin) {
+                span.end = i + 1;
+            } else {
+                self.sections.push((origin, i..i + 1));
+            }
+        }
+    }
+
+    fn visible_indices(
+        &self,
+        visible: &HashSet<[i32; 3]>,
+        camera: [f64; 3],
+        next: usize,
+    ) -> impl Iterator<Item = usize> + use<> {
+        let mut spans: Vec<_> = self
+            .sections
+            .iter()
+            .filter(|(origin, _)| visible.contains(origin) && section_near(*origin, camera))
+            .map(|(_, span)| span.clone())
+            .collect();
+        let split = spans.partition_point(|span| span.end <= next);
+        if split < spans.len() {
+            spans.rotate_left(split);
+            let start = spans[0].start;
+            if start < next {
+                spans[0].start = next;
+                spans.push(start..next);
+            }
+        }
+        spans.into_iter().flatten()
+    }
 }
 
 pub(crate) fn tick(host: &dyn ClientHost) {
@@ -421,21 +542,39 @@ impl Sweep {
     fn sample<T: Copy>(
         &mut self,
         candidates: &[Candidate<T>],
+        is_air: impl FnMut([i32; 3]) -> bool,
+    ) -> Vec<Candidate<T>> {
+        let start = candidates.partition_point(|c| c.index < self.next);
+        self.sample_iter(
+            candidates[start..]
+                .iter()
+                .chain(&candidates[..start])
+                .copied(),
+            |index| {
+                let i = candidates.binary_search_by_key(&index, |c| c.index).ok()?;
+                Some(candidates[i])
+            },
+            is_air,
+        )
+    }
+
+    fn sample_iter<T: Copy>(
+        &mut self,
+        candidates: impl Iterator<Item = Candidate<T>>,
+        current: impl Fn(usize) -> Option<Candidate<T>>,
         mut is_air: impl FnMut([i32; 3]) -> bool,
     ) -> Vec<Candidate<T>> {
         let mut air = Vec::new();
         let mut reads = 0;
         for &index in &self.retained {
-            if let Ok(i) = candidates.binary_search_by_key(&index, |c| c.index) {
-                let candidate = candidates[i];
+            if let Some(candidate) = current(index) {
                 reads += 1;
                 if is_air(candidate.at) {
                     air.push(candidate);
                 }
             }
         }
-        let start = candidates.partition_point(|c| c.index < self.next);
-        for &candidate in candidates[start..].iter().chain(&candidates[..start]) {
+        for candidate in candidates {
             if self.retained.binary_search(&candidate.index).is_ok() {
                 continue;
             }
@@ -460,6 +599,23 @@ impl Sweep {
     }
 }
 
+fn candidate<T: Copy>(
+    index: usize,
+    &(at, slot): &Cell,
+    models: &[Option<T>],
+    visible: &HashSet<[i32; 3]>,
+    camera: [f64; 3],
+) -> Option<Candidate<T>> {
+    let model = models.get(slot).copied().flatten()?;
+    let distance = distance(at, camera);
+    (distance <= RANGE_SQUARED && visible.contains(&section_at(at))).then_some(Candidate {
+        index,
+        at,
+        distance,
+        model,
+    })
+}
+
 fn candidates<T: Copy>(
     cells: &[Cell],
     models: &[Option<T>],
@@ -469,22 +625,7 @@ fn candidates<T: Copy>(
     cells
         .iter()
         .enumerate()
-        .filter_map(|(index, &(at, slot))| {
-            let model = models.get(slot).copied().flatten()?;
-            let distance = distance(at, camera);
-            if distance > RANGE_SQUARED
-                || !distance.is_finite()
-                || !visible.contains(&at.map(|n| n.div_euclid(16) * 16))
-            {
-                return None;
-            }
-            Some(Candidate {
-                index,
-                at,
-                distance,
-                model,
-            })
-        })
+        .filter_map(|(index, cell)| candidate(index, cell, models, visible, camera))
         .collect()
 }
 
@@ -528,11 +669,11 @@ pub(crate) fn submit(
         return;
     };
     let visible: HashSet<_> = view.sections.iter().map(|s| s.origin).collect();
-    let candidates = candidates(&shape.cells, &models, &visible, view.camera_position());
+    let camera = view.camera_position();
     let air = ["minecraft:air", "minecraft:cave_air", "minecraft:void_air"]
         .map(|name| host.block_key(name));
     let mut chunks = HashMap::new();
-    let projected = sweep.sample(&candidates, |at| {
+    let is_air = |at: [i32; 3]| {
         let chunk = [at[0].div_euclid(16), at[2].div_euclid(16)];
         if !*chunks
             .entry(chunk)
@@ -543,7 +684,14 @@ pub(crate) fn submit(
         level
             .block_state(host, at)
             .is_some_and(|existing| air.contains(&Some(existing.block())))
-    });
+    };
+    let projected = if shape.sections.is_empty() {
+        sweep.sample(&candidates(&shape.cells, &models, &visible, camera), is_air)
+    } else {
+        let lookup = |i| candidate(i, shape.cells.get(i)?, &models, &visible, camera);
+        let visible = shape.visible_indices(&visible, camera, sweep.next);
+        sweep.sample_iter(visible.filter_map(lookup), lookup, is_air)
+    };
     let current = update(|p| {
         if p.serial != serial || p.models_epoch != models_epoch || p.sweep.level != sweep.level {
             return false;
@@ -573,7 +721,8 @@ pub(crate) fn status(host: &mut dyn ClientHost) -> Option<i32> {
     Some(1)
 }
 pub(crate) fn status_text(key: Option<&Key>, l: crate::language::Language) -> String {
-    update(|p| match (key, p.key.as_ref() == key, p.loaded.as_ref()) {
+    update(|p| {
+        match (key, p.key.as_ref() == key, p.loaded.as_ref()) {
         (None, _, _) => l
             .text(
                 "Выберите видимое сохранённое размещение.",
@@ -590,8 +739,8 @@ pub(crate) fn status_text(key: Option<&Key>, l: crate::language::Language) -> St
         ),
         (_, true, Some(Err(Failure::TooLarge))) => l
             .text(
-                "Превышен лимит бета-проекции: 4096 блоков или размер файла.",
-                "Preview beta limit exceeded: 4096 blocks or file size.",
+                "Превышен размер файла или лимит проекции: 4096 блоков, кроме совместимых черновиков Map Art.",
+                "File size or preview limit exceeded: 4096 blocks, except compatible Map Art drafts.",
             )
             .into(),
         (_, true, Some(Err(_))) => l
@@ -601,6 +750,7 @@ pub(crate) fn status_text(key: Option<&Key>, l: crate::language::Language) -> St
             )
             .into(),
         _ => l.text("Читается схема…", "Reading schematic…").into(),
+    }
     })
 }
 
@@ -619,17 +769,34 @@ mod tests {
     #[test]
     fn capture_format_is_listed_and_can_start_a_bounded_preview() {
         let root = std::env::temp_dir().join(format!(
-            "sunrise-local-litematic-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+            "sunrise-local-litematic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
         ));
         fs::create_dir_all(root.join("schematics")).unwrap();
         let data = root.join("schematics");
         use crate::writer::{Metadata, Region, State};
         let mut region = Region::new("One", [0; 3], [1; 3]).unwrap();
-        region.set(0, 0, 0, &State { name: "minecraft:stone".into(), properties: BTreeMap::new() });
+        region.set(
+            0,
+            0,
+            0,
+            &State {
+                name: "minecraft:stone".into(),
+                properties: BTreeMap::new(),
+            },
+        );
         let bytes = crate::writer::write(
-            &Metadata { name: "Fixture".into(), author: "".into(), description: "".into(),
-                data_version: 3953, time_ms: 0 },
+            &Metadata {
+                name: "Fixture".into(),
+                author: "".into(),
+                description: "".into(),
+                data_version: 3953,
+                time_ms: 0,
+            },
             &[region],
         );
         fs::write(data.join("test.LITEMATIC"), &bytes).unwrap();
@@ -638,9 +805,16 @@ mod tests {
         fs::create_dir(data.join("directory.litematic")).unwrap();
         fs::write(root.join("outside.litematic"), &bytes).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(root.join("outside.litematic"), data.join("escape.litematic")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("outside.litematic"),
+            data.join("escape.litematic"),
+        )
+        .unwrap();
 
-        assert_eq!(litematic_names(&root).unwrap(), ["corrupt.litematic", "test.LITEMATIC"]);
+        assert_eq!(
+            litematic_names(&root).unwrap(),
+            ["corrupt.litematic", "test.LITEMATIC"]
+        );
         let mut p = placement();
         p.file = "test.LITEMATIC".into();
         assert_eq!(validate_new_litematic(&root, &p), Ok(()));
@@ -652,6 +826,169 @@ mod tests {
         p.file = "../outside.litematic".into();
         assert_eq!(validate_new_litematic(&root, &p), Err(Failure::File));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generated_flat_map_art_uses_indexed_preview_without_raising_the_general_limit() {
+        use crate::{map_art, writer};
+        use std::io::Write;
+
+        let art = map_art::generate(
+            map_art::Request::default(),
+            [1, 1],
+            &[42, 42, 42, 255],
+            &[map_art::Material {
+                state: schematic::BlockState::parse("red_carpet").unwrap(),
+                shades: [[42; 3]; 3],
+            }],
+            schematic::BlockState::parse("cobblestone").unwrap(),
+        )
+        .unwrap();
+        let nbt = writer::write(
+            &writer::Metadata {
+                name: "mapart-sample.litematic".into(),
+                author: "DraimHorizon".into(),
+                description: "Local map art draft".into(),
+                data_version: 42,
+                time_ms: 0,
+            },
+            &map_art::regions(&art).unwrap(),
+        );
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&nbt).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "sunrise-map-art-index-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let folder = root.join("schematics");
+        fs::create_dir_all(&folder).unwrap();
+        let mut p = placement();
+        p.file = "mapart-sample.litematic".into();
+        fs::write(folder.join(&p.file), gz.finish().unwrap()).unwrap();
+        let mut decoded = schematic::decode(&nbt).unwrap();
+        assert_eq!(decoded.blocks.len(), 33_024);
+        assert!(map_art_draft(&p.file, &decoded));
+        assert!(!map_art_draft("ordinary.litematic", &decoded));
+        assert!(!map_art_draft("mapart-../sample.litematic", &decoded));
+        assert!(matches!(
+            read_all(&root, &p, 32_768),
+            Err(Failure::TooLarge)
+        ));
+        if crate::TEST_PREVIEW {
+            assert_eq!(validate_new_litematic(&root, &p), Err(Failure::TooLarge));
+        } else {
+            assert_eq!(validate_new_litematic(&root, &p), Ok(()));
+            let shape = read_shapes(&root, &p).unwrap();
+            assert_eq!(shape.cells.len(), DRAFT_BLOCKS);
+            assert!(!shape.sections.is_empty());
+            assert!(shape.sections.iter().all(|(origin, span)| {
+                shape.cells[span.clone()]
+                    .iter()
+                    .all(|(at, _)| section_at(*at) == *origin)
+            }));
+            assert!(shape.cells.iter().any(|(at, id)| {
+                *at == [p.origin[0] + 1, p.origin[1] + 1, p.origin[2]]
+                    && shape.palette[*id] == "minecraft:cobblestone"
+            }));
+            let carpets = prepare_preview(decoded.clone(), &p, (LayerMode::Single, 1)).unwrap();
+            assert_eq!(carpets.cells.len(), DRAFT_WIDTH * DRAFT_ROWS);
+            assert!(carpets.cells.iter().all(|(at, _)| at[1] == p.origin[1] + 1));
+        }
+        let wrong = decoded.blocks[DRAFT_ROWS + 1].1.clone();
+        decoded.blocks[DRAFT_ROWS + 1].1 = schematic::BlockState::parse("command_block").unwrap();
+        assert!(!map_art_draft(&p.file, &decoded));
+        decoded.blocks[DRAFT_ROWS + 1].1 = wrong;
+        let old = decoded.blocks[0].0;
+        decoded.blocks[0].0 = decoded.blocks[1].0;
+        assert!(!map_art_draft(&p.file, &decoded));
+        decoded.blocks[0].0 = old;
+        decoded.ignored_data = 1;
+        assert!(!map_art_draft(&p.file, &decoded));
+        decoded.ignored_data = 0;
+        decoded.blocks.push((
+            [128, 0, 0],
+            schematic::BlockState::parse("cobblestone").unwrap(),
+        ));
+        assert!(matches!(
+            prepare_preview(decoded, &p, (LayerMode::All, 0)),
+            Err(Failure::TooLarge)
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn indexed_sweep_wraps_fairly_and_expires_nonresident_or_out_of_range_ghosts() {
+        let mut shape = Shape {
+            cells: (0..128)
+                .flat_map(|x| (0..128).map(move |z| ([x - 32, 0, z - 32], 0)))
+                .collect(),
+            palette: vec!["minecraft:cobblestone".into()],
+            sections: Vec::new(),
+        };
+        shape.build_index();
+        let camera = [0.0; 3];
+        let visible: HashSet<_> = shape.sections.iter().map(|(origin, _)| *origin).collect();
+        let far = [80, 0, 80];
+        assert!(visible.contains(&far));
+        assert!(!section_near(far, camera));
+        let expected = candidates(&shape.cells, &[Some(())], &visible, camera);
+        let cursor = expected[MAX_WORLD_READS].index;
+        let lookup = |i| candidate(i, shape.cells.get(i)?, &[Some(())], &visible, camera);
+        let order: Vec<_> = shape
+            .visible_indices(&visible, camera, cursor)
+            .filter_map(lookup)
+            .map(|c| c.index)
+            .collect();
+        let split = expected.partition_point(|c| c.index < cursor);
+        assert_eq!(
+            order,
+            expected[split..]
+                .iter()
+                .chain(&expected[..split])
+                .map(|c| c.index)
+                .collect::<Vec<_>>(),
+        );
+        let mut sweep = Sweep::default();
+        let mut seen = HashSet::new();
+        for _ in 0..expected.len().div_ceil(MAX_WORLD_READS - MAX_INSTANCES) {
+            let mut frame = HashSet::new();
+            let projected = sweep.sample_iter(
+                shape
+                    .visible_indices(&visible, camera, sweep.next)
+                    .filter_map(lookup),
+                lookup,
+                |at| {
+                    assert!(frame.insert(at));
+                    seen.insert(at);
+                    section_at(at) != [0; 3]
+                },
+            );
+            assert!(frame.len() <= MAX_WORLD_READS);
+            assert!(projected.len() <= MAX_INSTANCES);
+            assert!(projected.iter().all(|c| section_at(c.at) != [0; 3]));
+        }
+        assert_eq!(seen.len(), expected.len());
+        let next = sweep.next;
+        assert!(!sweep.retained.is_empty());
+        let empty = HashSet::new();
+        let hidden = |i| candidate(i, shape.cells.get(i)?, &[Some(())], &empty, camera);
+        assert!(
+            sweep
+                .sample_iter(
+                    shape
+                        .visible_indices(&empty, camera, next)
+                        .filter_map(hidden),
+                    hidden,
+                    |_| panic!("invisible ghost requested a read")
+                )
+                .is_empty()
+        );
+        assert!(sweep.retained.is_empty());
+        assert_eq!(shape.visible_indices(&visible, [f64::NAN; 3], 0).count(), 0);
     }
 
     #[test]
@@ -828,6 +1165,7 @@ mod tests {
             Ok(Shape {
                 cells: vec![],
                 palette: vec![],
+                sections: vec![],
             }),
         );
         assert!(p.loaded.is_none());

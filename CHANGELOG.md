@@ -1,5 +1,9 @@
 # История версий
 
+## 1.9.10
+
+- On Sunrise Full, preview compatible 128 × 128 Map Art drafts after manually copying the exported .litematic into the mod's managed schematics folder and choosing it under J → Schematics → Files. The separate 32,768-block verification cap is unchanged.
+
 ## 1.9.9
 
 - On Sunrise Full, keep the read-only auction catalogue when players use SMP's numbered spectral page arrows. The adjacent page and its exact return arrow must both match.

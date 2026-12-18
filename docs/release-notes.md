@@ -1,14 +1,12 @@
-## DraimHorizon 1.9.9
+## DraimHorizon 1.9.10
 
-**Horizon SMP compatibility in Sunrise Full.** On the auction screen opened
-with `/ah`, the read-only catalogue now recognizes the server's numbered
-spectral page arrows. The next page must be the one selected manually, and its
-reverse arrow must point back to the original page. Following it never opens
-a listing or performs a trade.
+**Preview 128 × 128 Map Art drafts in Sunrise Full.** Manually copy the exported
+`.litematic` from `config/draimhorizon/map-art-drafts` into the instance's
+managed `schematics` folder, then choose it in J → Schematics → Files. The
+preview only draws missing blocks in loaded, visible terrain within range.
+Nothing is placed or sent to the server.
 
-Live SMP messages in supported chat, whisper, join, leave and death formats
-can display a localized Mod or Admin label. The label is cosmetic, does not
-grant trust or permissions, and is not restored from chat history.
-
-The Test Preview profile, Horizon runtime behavior and publication workflows
-are unchanged. Sunrise publishing and Discover remain paused.
+The 4,096-block preview limit still applies to ordinary schematics. The
+separate Verify tool still stops at 32,768 expected blocks, so it cannot
+verify a complete 33,024-block Map Art draft. The Test Preview profile and
+publication workflows are unchanged.
