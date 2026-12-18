@@ -1,5 +1,9 @@
 # История версий
 
+## 1.9.2
+
+- On Sunrise, add an opt-in Map Art import from a local PNG or JPEG into a new 128 × 128 carpet `.litematic` draft. No blocks are placed and existing drafts are not overwritten.
+
 ## 1.9.1
 
 - On Sunrise, add a read-only catalogue of verified buy-now auction lots on the open page, with quantities, total prices, sellers and expiry text. Hover a row to locate its native slot.

@@ -1,0 +1,18 @@
+[module_override.map-art]
+to_crate = true
+reason = "the public local image importer reuses the shared pure planner"
+
+[[rewrite]]
+pattern = 'super::claim_borders_schematic'
+replace = 'crate::schematic'
+files = ["map_art.rs"]
+
+[[rewrite]]
+pattern = 'super::claim_borders_litematica_writer'
+replace = 'crate::writer'
+files = ["map_art.rs"]
+
+# Same codecs and exact versions as the pinned Sunrise client's image decoder.
+[smod.dependencies]
+png = '"=0.18.1"'
+zune-jpeg = '{ version = "=0.4.21", default-features = false, features = ["std"] }'

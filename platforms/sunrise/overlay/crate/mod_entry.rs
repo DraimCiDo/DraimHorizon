@@ -42,9 +42,10 @@ pub fn relay_autoconnect(host: &mut dyn mod_api::ClientHost) -> Option<bool> {
 /// One usage per client command, as `mod_api::Command` spells it. Every handler takes the words after
 /// the name itself, so each ends in optional text (`r` and `reply` take the whole line as the message);
 /// the game's chat tree rejects an argument a usage does not declare.
-pub const USAGES: [&str; 11] = [
+pub const USAGES: [&str; 12] = [
     "horizonschematic [args:text]",
     "horizonselection [args:text]",
+    "horizonmapart [args:text]",
     "horizonhelpers [args:text]",
     "claimborders [action:word]",
     "horizonmenu",
@@ -164,6 +165,8 @@ pub fn commands(out: &mut Vec<ClientCommandRegistration>) {
             command.executes_client(crate::public_schematic_keys::command)
         } else if usage.starts_with("horizonselection ") {
             command.executes_client(crate::public_schematic_capture::command)
+        } else if usage.starts_with("horizonmapart ") {
+            command.executes_client(crate::public_map_art::command)
         } else if usage.starts_with("horizonhelpers ") {
             command.executes_client(crate::public_player_helpers::command)
         } else if usage.starts_with("r ") || usage.starts_with("reply ") {

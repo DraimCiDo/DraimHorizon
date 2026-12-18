@@ -537,7 +537,7 @@ class ClientCommandUsageTests(unittest.TestCase):
         shared = re.findall(r'"([a-z]+)"', self.SHARED.split("]")[0])
         # These commands are owned by public Sunrise adapters, not the shared native dispatcher.
         self.assertEqual(sorted(u.split()[0] for u in self.usages()),
-                         sorted([*shared, "horizonhelpers", "horizonschematic", "horizonselection"]))
+                         sorted([*shared, "horizonhelpers", "horizonschematic", "horizonselection", "horizonmapart"]))
 
     def test_usages_follow_the_grammar_of_the_client_command_tree(self):
         for usage in self.usages():
@@ -556,7 +556,8 @@ class ClientCommandUsageTests(unittest.TestCase):
                  "horizonhelpers inventory on", "horizonhelpers tools off",
                  "horizonselection", "horizonselection corner1", "horizonselection corner2 -12 66 8",
                  "horizonselection add 0 64 1", "horizonselection clear", "horizonselection status",
-                 "horizonselection save", "horizonselection save my_build", "horizonschematic verify"]
+                 "horizonselection save", "horizonselection save my_build", "horizonschematic verify",
+                 "horizonmapart", "horizonmapart folders", "horizonmapart generate photo.png", "horizonmapart cancel"]
         for line in lines:
             self.assertTrue(usage_accepts(usages[line.split()[0]], line), line)
 
