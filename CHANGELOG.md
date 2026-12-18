@@ -1,5 +1,9 @@
 # История версий
 
+## 1.9.5
+
+- Run the pull-request Sunrise SDK check for the Full package only. The Test Preview profile and its release workflow are unchanged.
+
 ## 1.9.4
 
 - Add a dedicated pull-request check for Sunrise Full and Test Preview packages using the pinned official SDK. The check does not publish artifacts or releases.

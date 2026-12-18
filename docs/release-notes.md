@@ -1,5 +1,5 @@
-## DraimHorizon 1.9.4
+## DraimHorizon 1.9.5
 
-**Sunrise pull-request verification.** The new `sunrise-verify` check builds and validates both the Full and Test Preview packages against the pinned official Sunrise SDK when relevant changes target the main branch. The check reports both profiles separately and does not upload packages, deploy anything, or create a release. Horizon verification and gameplay are unchanged.
+**Full Sunrise pull-request verification.** The `sunrise-verify` check now validates only the Full package against the pinned official Sunrise SDK. It does not check Test Preview or upload any packages. The Test Preview profile, release workflow, Horizon checks and gameplay are unchanged.
 
 Sunrise publication remains paused; no release upload or Discover functionality is enabled.

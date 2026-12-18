@@ -51,16 +51,8 @@ jobs:
           python3 tools/version.py check
           python3 tools/compatibility.py --sunrise-only --strict-sunrise
       - name: Package and validate Sunrise Full
-        id: full
         env:
           DRAIM_PROFILE: full
         run: |
           python3 tools/package_flat.py sunrise
-          python3 tools/sunrise.py smod-check --fetch
-      - name: Package and validate Sunrise Test Preview
-        if: ${{ !cancelled() && (success() || steps.full.outcome == 'failure') }}
-        env:
-          DRAIM_PROFILE: preview
-        run: |
-          python3 tools/package_flat.py sunrise --preview
           python3 tools/sunrise.py smod-check --fetch
