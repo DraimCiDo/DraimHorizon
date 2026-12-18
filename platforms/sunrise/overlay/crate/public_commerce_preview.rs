@@ -12,6 +12,7 @@ use std::{
 
 const OPEN_WINDOW: Duration = Duration::from_secs(8);
 const REVIEW_WINDOW: Duration = Duration::from_secs(6);
+const PAGE_WINDOW: Duration = Duration::from_secs(2);
 const CATALOGUE_REFRESH: Duration = Duration::from_millis(250);
 const CATALOGUE_HEADER: f32 = 34.0;
 const CATALOGUE_ROW: f32 = 44.0;
@@ -57,14 +58,176 @@ impl Pending {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arrow {
+    Previous,
+    Next,
+}
+
+impl Arrow {
+    fn slot(self) -> usize {
+        match self {
+            Self::Previous => 47,
+            Self::Next => 51,
+        }
+    }
+
+    fn destination(self, (page, pages): (u32, u32)) -> Option<(u32, u32)> {
+        let target = match self {
+            Self::Previous => page.checked_sub(1)?,
+            Self::Next => page.checked_add(1)?,
+        };
+        (target != 0 && target <= pages).then_some((target, pages))
+    }
+
+    fn reverse(self) -> Self {
+        match self {
+            Self::Previous => Self::Next,
+            Self::Next => Self::Previous,
+        }
+    }
+}
+
+struct Route {
+    source: Container,
+    expected: (u32, u32),
+    reverse: Arrow,
+    at: Instant,
+}
+
+impl Route {
+    fn fresh(&self, now: Instant) -> bool {
+        now.checked_duration_since(self.at)
+            .is_some_and(|age| age <= PAGE_WINDOW)
+    }
+
+    fn accepts(&self, target: &Container, now: Instant) -> bool {
+        self.fresh(now)
+            && target.session == self.source.session
+            && target.menu != self.source.menu
+            && target.kind == Kind::Auction
+            && auction_page(&target.title) == Some(self.expected)
+    }
+}
+
+struct Press {
+    route: Route,
+    arrow: Arrow,
+    stack: ItemStack,
+    revision: i32,
+    mouse: [f32; 2],
+}
+
+enum Navigation {
+    Pressed(Press),
+    AwaitOpen(Route),
+    Opening(Route),
+    Candidate(Route, Container),
+}
+
 #[derive(Default)]
 struct State {
     pending: Option<Pending>,
     active: Option<Container>,
+    navigation: Option<Navigation>,
+    catalogue_only: bool,
     review: Option<Review>,
     review_press: Option<Option<Review>>,
     review_sent: Option<Container>,
     catalogue: Option<Catalogue>,
+}
+
+impl State {
+    fn forget_observations(&mut self) {
+        self.active = None;
+        self.catalogue_only = false;
+        self.review = None;
+        self.review_sent = None;
+        self.catalogue = None;
+        if self.review_press.is_some() {
+            // A consumed press still owns its release, but its captured target is gone.
+            self.review_press = Some(None);
+        }
+    }
+
+    fn clear_window(&mut self) {
+        self.forget_observations();
+        self.pending = None;
+        self.navigation = None;
+    }
+
+    fn await_page(&mut self, route: Route, confirmed: bool) {
+        if confirmed && self.active.as_ref() == Some(&route.source) {
+            self.clear_window();
+            self.navigation = Some(Navigation::AwaitOpen(route));
+        }
+    }
+
+    fn opened_packet(&mut self, session: Option<&Session>, now: Instant) {
+        self.forget_observations();
+        self.navigation = match self.navigation.take() {
+            Some(Navigation::AwaitOpen(route))
+                if route.fresh(now) && session == Some(&route.source.session) =>
+            {
+                Some(Navigation::Opening(route))
+            }
+            // An unsupported or intervening OpenScreen never lends its grant to a later one.
+            _ => None,
+        };
+    }
+
+    fn initialized(&mut self, window: Option<Container>, now: Instant) {
+        self.navigation = match (self.navigation.take(), window) {
+            (Some(Navigation::Opening(route)), Some(window)) if route.accepts(&window, now) => {
+                Some(Navigation::Candidate(route, window))
+            }
+            (Some(Navigation::AwaitOpen(route)), Some(window))
+                if route.fresh(now) && window == route.source =>
+            {
+                Some(Navigation::AwaitOpen(route))
+            }
+            (Some(Navigation::Candidate(route, bound)), Some(window))
+                if route.fresh(now) && bound == window =>
+            {
+                Some(Navigation::Candidate(route, bound))
+            }
+            _ => None,
+        };
+    }
+
+    fn activate(
+        &mut self,
+        window: Container,
+        now: Instant,
+        verified_page: bool,
+    ) -> Option<Container> {
+        if self.active.as_ref() == Some(&window) {
+            return Some(window);
+        }
+        self.forget_observations();
+        if let Some(Navigation::Candidate(route, bound)) = &self.navigation {
+            if bound == &window && route.accepts(&window, now) {
+                if !verified_page {
+                    return None; // Slots can arrive after OpenScreen.
+                }
+                self.navigation = None;
+                self.active = Some(window.clone());
+                self.catalogue_only = true;
+                return Some(window);
+            }
+            self.navigation = None;
+        }
+        if self
+            .pending
+            .take()
+            .is_some_and(|p| p.accepts(&window.session, window.kind, now))
+        {
+            self.active = Some(window.clone());
+            Some(window)
+        } else {
+            None
+        }
+    }
 }
 
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -128,18 +291,36 @@ pub fn reset() {
 }
 
 fn clear_window() {
-    state(|s| {
-        s.active = None;
-        s.pending = None;
-        s.review = None;
-        s.review_sent = None;
-        s.catalogue = None;
-    });
+    state(State::clear_window);
 }
 
 pub fn closing(screen: &ScreenView<'_>) {
-    if screen.id == "inventory" {
-        clear_window();
+    state(|s| {
+        if screen.id == "inventory" || s.navigation.is_some() {
+            s.clear_window();
+        }
+    });
+}
+
+pub fn packet(host: &dyn ClientHost, kind: &str) {
+    match kind {
+        "minecraft:open_screen" => {
+            let session = state(|s| matches!(s.navigation, Some(Navigation::AwaitOpen(_))))
+                .then(|| session(host))
+                .flatten();
+            state(|s| s.opened_packet(session.as_ref(), Instant::now()));
+        }
+        "minecraft:container_close" | "minecraft:mount_screen_open" | "minecraft:respawn" => {
+            clear_window();
+        }
+        _ => {}
+    }
+}
+
+pub fn shown(host: &dyn ClientHost, screen: &ScreenView<'_>) {
+    if state(|s| s.navigation.is_some()) {
+        let window = current_container(host, screen);
+        state(|s| s.initialized(window, Instant::now()));
     }
 }
 
@@ -189,7 +370,13 @@ fn current_container(host: &dyn ClientHost, screen: &ScreenView<'_>) -> Option<C
 }
 
 fn activate(host: &dyn ClientHost, screen: &ScreenView<'_>) -> Option<Container> {
-    if screen.id != "inventory" || !state(|s| s.pending.is_some() || s.active.is_some()) {
+    if screen.id != "inventory"
+        || !state(|s| {
+            s.pending.is_some()
+                || s.active.is_some()
+                || matches!(s.navigation, Some(Navigation::Candidate(..)))
+        })
+    {
         return None;
     }
     let Some(container) = current_container(host, screen) else {
@@ -197,24 +384,26 @@ fn activate(host: &dyn ClientHost, screen: &ScreenView<'_>) -> Option<Container>
         return None;
     };
     let now = Instant::now();
-    state(|s| {
-        if s.active.as_ref() == Some(&container) {
-            return Some(container);
-        }
-        s.active = None;
-        s.review = None;
-        s.review_sent = None;
-        s.catalogue = None;
-        if s.pending
-            .take()
-            .is_some_and(|p| p.accepts(&container.session, container.kind, now))
+    let reverse = state(|s| match &s.navigation {
+        Some(Navigation::Candidate(route, bound))
+            if bound == &container && route.accepts(bound, now) =>
         {
-            s.active = Some(container.clone());
-            Some(container)
-        } else {
-            None
+            Some(route.reverse)
         }
-    })
+        _ => None,
+    });
+    let verified = reverse.is_some_and(|arrow| {
+        container.menu.state_id(host).is_some_and(|revision| {
+            container
+                .menu
+                .slot_kinds(host)
+                .is_some_and(|kinds| top_slots(&kinds))
+                && identified(host, &container)
+                && arrow_stack(host, container.menu, arrow).is_some()
+                && catalogue_current(host, screen, &container, revision)
+        })
+    });
+    state(|s| s.activate(container, now, verified))
 }
 
 fn top_slots(kinds: &[MenuSlotKind]) -> bool {
@@ -281,7 +470,17 @@ fn identified(host: &dyn ClientHost, window: &Container) -> bool {
     }
 }
 
-fn item_hover(rects: &[Option<[f32; 4]>], cursor: [f32; 2], kind: Kind) -> Option<usize> {
+fn arrow_stack(host: &dyn ClientHost, menu: MenuRef, arrow: Arrow) -> Option<ItemStack> {
+    let stack = menu.slot(host, arrow.slot())??;
+    let title = name(host, &stack)?;
+    let named = match arrow {
+        Arrow::Previous => matches!(title.as_str(), "Previous page" | "Предыдущая страница"),
+        Arrow::Next => matches!(title.as_str(), "Next page" | "Следующая страница"),
+    };
+    (named && stack.item().id(host) == Some("minecraft:arrow")).then_some(stack)
+}
+
+fn hovered_slot(rects: &[Option<[f32; 4]>], cursor: [f32; 2]) -> Option<usize> {
     if rects.len() != STORAGE + 36 {
         return None;
     }
@@ -290,13 +489,14 @@ fn item_hover(rects: &[Option<[f32; 4]>], cursor: [f32; 2], kind: Kind) -> Optio
         .enumerate()
         .filter(|(_, rect)| rect.is_some_and(|r| style::contains(r, cursor)));
     let (slot, rect) = hits.next()?;
-    if hits.next().is_some()
-        || !goods_slot(kind, slot)
-        || !rect.is_some_and(|r| r[2] == 16.0 && r[3] == 16.0)
-    {
+    if hits.next().is_some() || !rect.is_some_and(|r| r[2] == 16.0 && r[3] == 16.0) {
         return None;
     }
     Some(slot)
+}
+
+fn item_hover(rects: &[Option<[f32; 4]>], cursor: [f32; 2], kind: Kind) -> Option<usize> {
+    hovered_slot(rects, cursor).filter(|&slot| goods_slot(kind, slot))
 }
 
 fn goods_slot(kind: Kind, slot: usize) -> bool {
@@ -492,6 +692,114 @@ fn target_matches(host: &dyn ClientHost, screen: &ScreenView<'_>, r: &Review) ->
         && review_matches(host, screen, r)
 }
 
+pub fn page_pressed(
+    host: &dyn ClientHost,
+    screen: &ScreenView<'_>,
+    button: i32,
+    modifiers: u32,
+    double_click: bool,
+) {
+    let active = state(|s| {
+        s.navigation = None;
+        s.active.clone()
+    });
+    let Some(window) = active.filter(|window| window.kind == Kind::Auction) else {
+        return;
+    };
+    if !deliberate_press(button, modifiers, double_click) || !review_enabled(host) {
+        return;
+    }
+    let Some(revision) = window.menu.state_id(host) else {
+        return;
+    };
+    if !catalogue_current(host, screen, &window, revision) {
+        return;
+    }
+    let Some(slot) = window
+        .menu
+        .slot_boxes(host)
+        .and_then(|boxes| hovered_slot(&boxes, screen.mouse))
+    else {
+        return;
+    };
+    let Some(arrow) = [Arrow::Previous, Arrow::Next]
+        .into_iter()
+        .find(|arrow| arrow.slot() == slot)
+    else {
+        return;
+    };
+    let Some(expected) = auction_page(&window.title).and_then(|page| arrow.destination(page))
+    else {
+        return;
+    };
+    let Some(stack) = arrow_stack(host, window.menu, arrow) else {
+        return;
+    };
+    if window.menu.quick_craft_slot_count(host).is_some()
+        || !window
+            .menu
+            .slot_kinds(host)
+            .is_some_and(|kinds| top_slots(&kinds))
+        || !identified(host, &window)
+        || !catalogue_current(host, screen, &window, revision)
+    {
+        return;
+    }
+    state(|s| {
+        if s.active.as_ref() == Some(&window) {
+            s.navigation = Some(Navigation::Pressed(Press {
+                route: Route {
+                    source: window,
+                    expected,
+                    reverse: arrow.reverse(),
+                    at: Instant::now(),
+                },
+                arrow,
+                stack,
+                revision,
+                mouse: screen.mouse,
+            }));
+        }
+    });
+}
+
+pub fn page_post(host: &dyn ClientHost, screen: &ScreenView<'_>, handled: bool) {
+    let Some(press) = state(|s| {
+        if !matches!(s.navigation, Some(Navigation::Pressed(_))) {
+            return None;
+        }
+        match s.navigation.take() {
+            Some(Navigation::Pressed(press)) => Some(press),
+            _ => None,
+        }
+    }) else {
+        return;
+    };
+    let window = &press.route.source;
+    let now = Instant::now();
+    // Press.Post can also be handled by another widget. The stock click must have
+    // moved the exact arrow into the previously empty cursor, on the same live revision.
+    let confirmed = handled
+        && press.route.fresh(now)
+        && press.mouse == screen.mouse
+        && review_enabled(host)
+        && current_container(host, screen).as_ref() == Some(window)
+        && window.menu.state_id(host) == Some(press.revision)
+        && matches!(window.menu.slot(host, press.arrow.slot()), Some(None))
+        && window.menu.carried(host).flatten().is_some_and(|stack| {
+            stack.count() == press.stack.count() && stack.is_stackable_with(&press.stack)
+        });
+    state(|s| {
+        s.await_page(
+            Route {
+                at: now,
+                ..press.route
+            },
+            confirmed,
+        )
+    });
+}
+
 pub fn review_pressed(
     screen: &ScreenView<'_>,
     button: i32,
@@ -528,14 +836,16 @@ pub fn review_released(
     };
     if let Some(r) = press.filter(|r| modifiers == 0 && style::contains(r.action, screen.mouse)) {
         let same_button = state(|s| {
-            s.review.as_ref().is_some_and(|shown| {
-                shown.window == r.window
-                    && shown.revision == r.revision
-                    && shown.slot == r.slot
-                    && shown.action == r.action
-                    && shown.stack.count() == r.stack.count()
-                    && shown.stack.is_stackable_with(&r.stack)
-            })
+            !s.catalogue_only
+                && s.active.as_ref() == Some(&r.window)
+                && s.review.as_ref().is_some_and(|shown| {
+                    shown.window == r.window
+                        && shown.revision == r.revision
+                        && shown.slot == r.slot
+                        && shown.action == r.action
+                        && shown.stack.count() == r.stack.count()
+                        && shown.stack.is_stackable_with(&r.stack)
+                })
         });
         if same_button && target_matches(host, screen, &r) {
             let unused = state(|s| {
@@ -901,7 +1211,7 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
         let preview = preview(host, &stack, window.kind)?;
         Some((slot, stack, preview))
     });
-    let enabled = !state(|s| s.review_sent.as_ref() == Some(&window));
+    let enabled = state(|s| !s.catalogue_only && s.review_sent.as_ref() != Some(&window));
     let live_revision = enabled.then(|| window.menu.state_id(host)).flatten();
     let (preview, capture, anchor) = match observed {
         Some((slot, stack, preview)) => {
@@ -1025,6 +1335,118 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn page(now: Instant, scope: &str, epoch: u64, generation: u64, title: &str) -> Container {
+        let player = mod_api::__private::game::player_ref(
+            mod_api::EntityRef::new(mod_api::WorldEpoch::new(epoch), 1),
+            42,
+        );
+        Container {
+            session: Session {
+                scope: scope.into(),
+                started: now,
+                epoch,
+            },
+            menu: mod_api::__private::game::menu_ref(player, 12, generation),
+            title: title.into(),
+            kind: Kind::Auction,
+        }
+    }
+
+    fn forward(source: &Container, now: Instant) -> Route {
+        Route {
+            source: source.clone(),
+            expected: Arrow::Next
+                .destination(auction_page(&source.title).unwrap())
+                .unwrap(),
+            reverse: Arrow::Previous,
+            at: now,
+        }
+    }
+
+    #[test]
+    fn manual_page_two_revalidates_exact_receiver_without_reusing_rows_or_review() {
+        let now = Instant::now();
+        let first = page(now, "server#account", 1, 21, "Auction House · 1/5 0c");
+        let second = page(now, "server#account", 1, 23, "Auction House · 2/5 0c");
+        let mut state = State {
+            active: Some(first.clone()),
+            review_sent: Some(first.clone()),
+            review_press: Some(None),
+            catalogue: Some(Catalogue {
+                window: first.clone(),
+                revision: 6,
+                inventory: [1.0; 4],
+                rows: Vec::new().into(),
+                checked: now,
+                offset: 3,
+                surface: None,
+            }),
+            ..State::default()
+        };
+        state.await_page(forward(&first, now), true);
+        assert!(state.catalogue.is_none() && state.review_sent.is_none());
+        assert!(matches!(state.review_press, Some(None)));
+        state.opened_packet(Some(&first.session), now);
+        state.initialized(Some(second.clone()), now);
+        assert!(state.activate(second.clone(), now, false).is_none());
+        assert!(state.catalogue.is_none());
+        assert_eq!(
+            state.activate(second.clone(), now, true),
+            Some(second.clone())
+        );
+        assert!(state.catalogue_only);
+        assert_eq!(
+            state.activate(second, now, true).unwrap().title,
+            "Auction House · 2/5 0c"
+        );
+        assert!(state.catalogue_only);
+    }
+
+    #[test]
+    fn pagination_rejects_unhandled_effect_close_expiry_and_intervening_receiver() {
+        let now = Instant::now();
+        let first = page(now, "server#account", 1, 21, "Auction House · 1/5 0c");
+        let second = page(now, "server#account", 1, 23, "Auction House · 2/5 0c");
+        for refusal in 0..8 {
+            let mut state = State {
+                active: Some(first.clone()),
+                ..State::default()
+            };
+            // Without a confirmed native pickup (including canceled/nonhandled input), nothing arms.
+            if refusal != 0 {
+                state.await_page(forward(&first, now), true);
+            } else {
+                state.await_page(forward(&first, now), false);
+            }
+            if refusal == 1 {
+                state.clear_window();
+            }
+            let at = if refusal == 2 {
+                now + PAGE_WINDOW + Duration::from_millis(1)
+            } else {
+                now
+            };
+            state.opened_packet(Some(&first.session), at);
+            match refusal {
+                3 => state.initialized(None, now),
+                4 => state.initialized(
+                    Some(page(now, "server#account", 1, 22, "Auction House · 3/5 0c")),
+                    now,
+                ),
+                5 => state.initialized(Some(page(now, "other#account", 1, 23, &second.title)), now),
+                6 => state.initialized(Some(first.clone()), now),
+                7 => state.opened_packet(Some(&first.session), now),
+                _ => {}
+            }
+            state.initialized(Some(second.clone()), now);
+            assert!(
+                state.activate(second.clone(), now, true).is_none(),
+                "{refusal}"
+            );
+            assert!(state.catalogue.is_none());
+        }
+    }
 
     #[test]
     fn only_a_matching_recent_manual_command_arms_this_connection() {

@@ -1,5 +1,9 @@
 # История версий
 
+## 1.9.8
+
+- On Sunrise Full, keep the read-only auction catalogue on pages opened by verified manual Next or Previous clicks. Each page is read separately, and the mod never navigates, reviews or trades from a followed page.
+
 ## 1.9.7
 
 - On Sunrise, keep checking visible schematic positions beyond the nearest already-built blocks so nearby gaps can appear in the ghost preview. The existing per-frame limits are unchanged.

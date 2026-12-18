@@ -1,7 +1,11 @@
-## DraimHorizon 1.9.7
+## DraimHorizon 1.9.8
 
-**Sunrise schematic preview.** A block that needs placing can now appear in an otherwise mostly finished schematic even when the nearest 512 positions are already filled. Visible positions are checked in batches while the previously shown ghosts are rechecked every frame. Only currently loaded, visible air positions are drawn.
+**Read-only auction pagination in Sunrise Full.** Open the auction by typing
+`/ah`, then use the server's own Next or Previous arrow. The catalogue follows
+an immediate, verified in-place page replacement and reads the new page from
+scratch. It does not open listings, buy, sell or turn pages. If the server closes
+the inventory first or the replacement cannot be verified, reopen `/ah` to
+restore the catalogue on the initial page.
 
-The 512 position checks and 256 ghost blocks per frame stay unchanged. The preview does not load chunks, place blocks, or edit the world. The Test Preview profile and release settings are unchanged.
-
-Sunrise publication remains paused; no release upload or Discover functionality is enabled.
+Horizon behavior, the Test Preview profile and publication workflows are unchanged.
+Sunrise publishing and Discover remain paused.

@@ -141,6 +141,7 @@ impl Hooks for Mod {
 
     fn client_packet(&self, host: &mut dyn ClientHost, event: &mut mod_api::ClientPacketEvent<'_>) {
         public_server_ui::packet(&*host, event.packet.id.as_str());
+        public_commerce_preview::packet(&*host, event.packet.id.as_str());
     }
 
     fn input_key(&self, host: &mut dyn ClientHost, event: &mut mod_api::InputKeyEvent<'_>) {
@@ -183,6 +184,7 @@ impl Hooks for Mod {
         public_chat_view::screen_shown(event.screen, true);
         public_inventory_search::shown(host, event.screen);
         public_inventory_sort::shown(host, event.screen);
+        public_commerce_preview::shown(host, event.screen);
         if event.screen.id == "chat" && host.on("draimhorizon") {
             public_outgoing::layout_input(event.screen, event.widgets);
         }
@@ -254,8 +256,19 @@ impl Hooks for Mod {
         if public_chat_view::pressed(&*host, event.screen, event.button) {
             mod_api::Flow::Cancel
         } else {
+            public_commerce_preview::page_pressed(
+                &*host, event.screen, event.button, event.modifiers, event.double_click,
+            );
             mod_api::Flow::Continue
         }
+    }
+
+    fn screen_mouse_button_pressed_post(
+        &self,
+        host: &mut dyn ClientHost,
+        event: &mut mod_api::ScreenMouseButtonPressedPostEvent<'_>,
+    ) {
+        public_commerce_preview::page_post(&*host, event.screen, event.was_click_handled);
     }
 
     fn screen_mouse_button_released_pre(
