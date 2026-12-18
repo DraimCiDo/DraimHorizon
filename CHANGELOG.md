@@ -1,5 +1,9 @@
 # История версий
 
+## 1.7.0
+
+- Show the player’s most recent death on the Sunrise explored map in its recorded dimension.
+
 ## 1.6.0
 
 - Restore the Map and claims tab in Sunrise's J menu for available map preferences and optional 3D claim borders.

@@ -662,6 +662,7 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
         1.0
     };
     let language = public_chat::state(|s| s.settings.language);
+    let death = host.local_player().and_then(|player| player.last_death_location(host));
     let snapshot = state(|s| {
         let tex = s.texture;
         let failed = s.worker_failed;
@@ -686,6 +687,8 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
                 shown,
                 worker_failed: failed,
                 upload_failed,
+                last_death: death.as_ref().and_then(|death| last_death_point(death, &v.dimension)),
+                label_death: v.prefs.labels,
             }
         })
     });
@@ -740,6 +743,37 @@ struct Snapshot {
     shown: bool,
     worker_failed: bool,
     upload_failed: bool,
+    last_death: Option<[f64; 2]>,
+    label_death: bool,
+}
+
+fn last_death_point(death: &mod_api::GlobalPos, dimension: &str) -> Option<[f64; 2]> {
+    if death.dimension().to_string() != dimension {
+        return None;
+    }
+    let position = death.pos();
+    Some([f64::from(position.x) + 0.5, f64::from(position.z) + 0.5])
+}
+
+fn paint_last_death(ui: &mut Ui<'_>, rect: [f32; 4], view: &Snapshot, language: Language) {
+    let Some(at) = view.last_death.and_then(|point|
+        project(rect, view.center, view.bpp, view.aspect, point))
+    else {
+        return;
+    };
+    let [x, y] = at;
+    ui.canvas.push_clip(rect);
+    ui.fill([x - 6.0, y - 6.0, 12.0, 12.0], 0xef351b27);
+    ui.icon(style::Icon::Close, [x - 5.0, y - 5.0, 10.0, 10.0], 0xff879b);
+    if view.label_death {
+        let label = ui.clip(language.text("Последняя смерть", "Last death"), rect[2] - 12.0);
+        let width = ui.width(&label) + 8.0;
+        let left = (x + 8.0).min(rect[0] + rect[2] - width).max(rect[0]);
+        let top = (y + 8.0).min(rect[1] + rect[3] - 15.0).max(rect[1]);
+        ui.fill([left, top, width, 15.0], 0xef351b27);
+        ui.text(&label, [left + 4.0, top + 3.0], 0xff879b, 1.0);
+    }
+    let _ = ui.canvas.pop();
 }
 
 fn dimension_label(dimension: &str) -> &str {
@@ -895,6 +929,7 @@ fn paint(
             [VIEW_SIZE as i32, VIEW_SIZE as i32],
             0xffffffff,
         );
+        paint_last_death(ui, rect, snapshot, language);
         pins(ui, rect, visible_pins, mouse);
         if snapshot.dimension == snapshot.live_dimension
             && let Some(at) = project(rect, snapshot.center, snapshot.bpp, snapshot.aspect, snapshot.player)
@@ -1191,6 +1226,20 @@ pub fn reset(host: &mut dyn ClientHost) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_death_uses_the_authoritative_dimension_and_block_center() {
+        let death = mod_api::GlobalPos::new(
+            Identifier::parse("minecraft:the_nether").unwrap(),
+            mod_api::BlockPos::new(-8, 41, 12),
+        );
+        let point = last_death_point(&death, "minecraft:the_nether").unwrap();
+        assert_eq!(point, [-7.5, 12.5]);
+        assert_eq!(last_death_point(&death, "minecraft:overworld"), None);
+        let rect = [10.0, 20.0, 256.0, 128.0];
+        assert_eq!(project(rect, point, 1.0, 2.0, point), Some([138.0, 84.0]));
+        assert_eq!(project(rect, [500.0, 500.0], 1.0, 2.0, point), None);
+    }
 
     #[test]
     fn map_projection_tracks_pan_zoom_and_clips_invalid_points() {
