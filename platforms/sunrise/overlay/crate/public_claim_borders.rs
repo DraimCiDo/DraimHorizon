@@ -1,7 +1,8 @@
 //! Opt-in 3D claim borders on the public Sunrise path: own and friends' claims as outer cages,
 //! submitted as world lines each view, depth-tested or through walls as the settings choose.
-use crate::{client_state, runtime, visualization};
+use crate::{client_state, public_claim_observations, runtime, visualization};
 use mod_api::{ClientHost, HudMode, WorldDepth, WorldDrawContext, WorldLine};
+use std::collections::BTreeSet;
 
 const ID: &str = "draimhorizon";
 
@@ -42,11 +43,25 @@ fn territories(dimension: &str) -> Vec<(i32, i32)> {
     land
 }
 
+fn own_territories(dimension: &str) -> Vec<(i32, i32)> {
+    runtime::with_state(|s| s.shared_claims())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|claim| claim.dimension == dimension)
+        .map(|claim| (claim.x, claim.z))
+        .collect()
+}
+
+pub(crate) fn known_claim_chunks(dimension: &str) -> BTreeSet<(i32, i32)> {
+    own_territories(dimension)
+        .into_iter()
+        .chain(territories(dimension))
+        .collect()
+}
+
 /// `submit_custom_geometry`: the cages around the player, rebuilt from the current claim state.
 pub fn submit(host: &dyn ClientHost, draw: &mut dyn WorldDrawContext) {
-    if !host.on(ID)
-        || host.hud_mode() != HudMode::AllVisible
-        || !runtime::with_state(|s| s.enabled)
+    if !host.on(ID) || host.hud_mode() != HudMode::AllVisible || !runtime::with_state(|s| s.enabled)
     {
         return;
     }
@@ -60,18 +75,36 @@ pub fn submit(host: &dyn ClientHost, draw: &mut dyn WorldDrawContext) {
         return;
     };
     let settings: visualization::Settings = client_state::state(|c| c.visual.clone());
-    let own: Vec<(i32, i32)> = if settings.own_visible {
-        runtime::with_state(|s| s.shared_claims())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| c.dimension == dimension)
-            .map(|c| (c.x, c.z))
-            .collect()
+    let own = if settings.own_visible || settings.friends_visible {
+        own_territories(&dimension)
     } else {
         Vec::new()
     };
     let friends = if settings.friends_visible {
         territories(&dimension)
+    } else {
+        Vec::new()
+    };
+    let observed = if settings.friends_visible
+        && let Some(scope) = public_claim_observations::session(host)
+    {
+        let confirmed = own.iter().chain(&friends).copied().collect();
+        let half_span = [f64::from(settings.distance); 2];
+        public_claim_observations::for_render(
+            &scope,
+            &dimension,
+            [position[0], position[2]],
+            half_span,
+            &confirmed,
+        )
+        .into_iter()
+        .map(|cell| (cell.x, cell.z))
+        .collect()
+    } else {
+        Vec::new()
+    };
+    let own = if settings.own_visible {
+        own
     } else {
         Vec::new()
     };
@@ -85,11 +118,21 @@ pub fn submit(host: &dyn ClientHost, draw: &mut dyn WorldDrawContext) {
     for (claims, color) in [
         (friends, settings.styled_color(true)),
         (own, settings.styled_color(false)),
+        (
+            observed,
+            (settings.styled_color(true) & 0xff00_0000) | 0xe45b65,
+        ),
     ] {
         for (start, end) in
             visualization::geometry_with_spacing(claims, position, &settings, spacing)
         {
-            lines.push(WorldLine::new(start, end, color, settings.line_width, depth));
+            lines.push(WorldLine::new(
+                start,
+                end,
+                color,
+                settings.line_width,
+                depth,
+            ));
         }
     }
     if !lines.is_empty() {

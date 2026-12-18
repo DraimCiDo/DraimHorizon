@@ -5,12 +5,13 @@
 //! and a dynamic texture. Terrain is the player's explored terrain: tiles scanned from public
 //! chunk snapshots by the live minimap are persisted through the shared `map_history` store and
 //! composed off the game thread by the shared `map_worker` worker at the native
-//! `claim_borders/maps` root and DHMAP02 format. Navigation is read-only (drag, wheel, recenter,
-//! stored dimension cycling); there is no seed generation, mob/death layer, waypoint editing or
-//! map schema/format change here.
+//! `claim_borders/maps` root and DHMAP02 format. The viewer can open the shared waypoint editor;
+//! it does not generate seed terrain, add a mob/death layer or change the map format.
 use crate::{
     claim_map as model, client_state, language::Language, map_history as history, map_worker,
-    public_chat, public_chat_view, public_minimap_scan::Layer, ui_canvas::Ui, ui_style as style,
+    public_chat, public_chat_view, public_claim_borders, public_claim_observations,
+    public_minimap_scan::Layer, public_waypoint_editor,
+    ui_canvas::Ui, ui_style as style, waypoints::Waypoint,
 };
 use mod_api::{ClientHost, DrawContext, Identifier, ScreenView};
 use std::{
@@ -93,6 +94,7 @@ struct Viewer {
     /// Exact query/render context accepted for the pixels currently in the dynamic texture.
     /// Draw shows it only while the live desired query is identical (including aspect).
     shown: Option<map_worker::Query>,
+    rendered_pins: Option<RenderedPins>,
 }
 
 struct MapState {
@@ -191,7 +193,7 @@ fn reset_session(host: &mut dyn ClientHost) {
     });
 }
 
-fn close_viewer(host: &mut dyn ClientHost) {
+fn clear_viewer(host: &mut dyn ClientHost) {
     drop_texture(host);
     state(|s| {
         s.force_refresh = false;
@@ -201,6 +203,10 @@ fn close_viewer(host: &mut dyn ClientHost) {
         s.upload_retry_at = None;
         s.viewer = None;
     });
+}
+
+fn close_viewer(host: &mut dyn ClientHost) {
+    clear_viewer(host);
     if host.mod_screen() == Some(ID) {
         host.mod_screen_close(ID);
     }
@@ -477,6 +483,7 @@ pub fn tick(host: &mut dyn ClientHost) {
                             dimensions: Vec::new(),
                             warning: None,
                             shown: None,
+                            rendered_pins: None,
                         });
                     });
                 }
@@ -656,6 +663,7 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
         1.0
     };
     let language = public_chat::state(|s| s.settings.language);
+    let death = host.local_player().and_then(|player| player.last_death_location(host));
     let snapshot = state(|s| {
         let tex = s.texture;
         let failed = s.worker_failed;
@@ -664,7 +672,9 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
             v.map_aspect = aspect;
             let desired = desired_query(v, aspect);
             let shown = accepted_matches(v, tex, &desired);
+            v.rendered_pins = None;
             Snapshot {
+                pin_view: pin_view(v, rect),
                 scope: v.scope.clone(),
                 dimension: v.dimension.clone(),
                 live_dimension: v.live_dimension.clone(),
@@ -678,19 +688,51 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
                 shown,
                 worker_failed: failed,
                 upload_failed,
+                last_death: death.as_ref().and_then(|death| last_death_point(death, &v.dimension)),
+                label_death: v.prefs.labels,
+                claim_prefs: v.prefs,
             }
         })
     });
     let Some(snapshot) = snapshot else {
         return false;
     };
+    let pins = if snapshot.shown {
+        visible_pins(&snapshot.scope, &snapshot.pin_view, snapshot.aspect)
+    } else {
+        Vec::new()
+    };
+    let observed_claims = observed_claim_overlay(host, &snapshot);
+    let editor_owner = (!pins.is_empty() && size[0] >= 240.0 && size[1] >= 200.0)
+        .then(|| public_waypoint_editor::owner(host))
+        .flatten()
+        .filter(|owner| owner.scope == snapshot.scope);
+    let mut painted = false;
     public_chat_view::draw_on_screen(host, draw, |_, ui| {
-        paint(ui, rect, size, &snapshot, language, screen.mouse);
+        let edit_hint = editor_owner.is_some() && unique_pin(&pins, rect, screen.mouse).is_some();
+        paint(ui, size, &snapshot, (&pins, edit_hint), &observed_claims, language, screen.mouse);
+        painted = true;
     });
+    if painted && let Some(owner) = editor_owner
+    {
+        state(|s| {
+            if let Some(v) = s.viewer.as_mut()
+                && v.scope == snapshot.scope
+                && pin_view(v, rect) == snapshot.pin_view
+            {
+                v.rendered_pins = Some(RenderedPins {
+                    view: snapshot.pin_view,
+                    owner,
+                    pins,
+                });
+            }
+        });
+    }
     true
 }
 
 struct Snapshot {
+    pin_view: PinView,
     scope: String,
     dimension: String,
     live_dimension: String,
@@ -704,6 +746,67 @@ struct Snapshot {
     shown: bool,
     worker_failed: bool,
     upload_failed: bool,
+    last_death: Option<[f64; 2]>,
+    label_death: bool,
+    claim_prefs: model::Preferences,
+}
+
+fn observed_claim_overlay(host: &dyn ClientHost, snapshot: &Snapshot) -> Vec<model::OverlayRect> {
+    if !snapshot.shown || !snapshot.claim_prefs.friends || snapshot.dimension != snapshot.live_dimension {
+        return Vec::new();
+    }
+    let Some(scope) = public_claim_observations::session(host) else {
+        return Vec::new();
+    };
+    let confirmed = public_claim_borders::known_claim_chunks(&snapshot.dimension);
+    let half_height = 64.0 * snapshot.bpp;
+    let cells = public_claim_observations::for_render(
+        &scope,
+        &snapshot.dimension,
+        snapshot.center,
+        [half_height * snapshot.aspect, half_height],
+        &confirmed,
+    );
+    let prefs = model::Preferences { grid: false, ..snapshot.claim_prefs };
+    model::overlay_rects(
+        model::View {
+            center: snapshot.center,
+            blocks_per_pixel: snapshot.bpp as f32,
+        },
+        &snapshot.dimension,
+        &model::Snapshot { cells, ..model::Snapshot::default() },
+        prefs,
+        snapshot.pin_view.rect,
+    )
+}
+
+fn last_death_point(death: &mod_api::GlobalPos, dimension: &str) -> Option<[f64; 2]> {
+    if death.dimension().to_string() != dimension {
+        return None;
+    }
+    let position = death.pos();
+    Some([f64::from(position.x) + 0.5, f64::from(position.z) + 0.5])
+}
+
+fn paint_last_death(ui: &mut Ui<'_>, rect: [f32; 4], view: &Snapshot, language: Language) {
+    let Some(at) = view.last_death.and_then(|point|
+        project(rect, view.center, view.bpp, view.aspect, point))
+    else {
+        return;
+    };
+    let [x, y] = at;
+    ui.canvas.push_clip(rect);
+    ui.fill([x - 6.0, y - 6.0, 12.0, 12.0], 0xef351b27);
+    ui.icon(style::Icon::Close, [x - 5.0, y - 5.0, 10.0, 10.0], 0xff879b);
+    if view.label_death {
+        let label = ui.clip(language.text("Последняя смерть", "Last death"), rect[2] - 12.0);
+        let width = ui.width(&label) + 8.0;
+        let left = (x + 8.0).min(rect[0] + rect[2] - width).max(rect[0]);
+        let top = (y + 8.0).min(rect[1] + rect[3] - 15.0).max(rect[1]);
+        ui.fill([left, top, width, 15.0], 0xef351b27);
+        ui.text(&label, [left + 4.0, top + 3.0], 0xff879b, 1.0);
+    }
+    let _ = ui.canvas.pop();
 }
 
 fn dimension_label(dimension: &str) -> &str {
@@ -718,30 +821,85 @@ fn project(rect: [f32; 4], center: [f64; 2], bpp: f64, aspect: f64, point: [f64;
         .then_some([rect[0] + rect[2] * u as f32, rect[1] + rect[3] * v as f32])
 }
 
-fn pins(ui: &mut Ui<'_>, rect: [f32; 4], view: &Snapshot, mouse: [f32; 2]) {
-    let visible = client_state::state(|c| {
-        if c.scope != view.scope { return Vec::new(); }
-        let Some(store) = &c.waypoints else { return Vec::new(); };
-        store.all(&c.scope).into_iter()
+#[derive(PartialEq)]
+struct PinView {
+    rect: [f32; 4],
+    center: [f64; 2],
+    bpp: f64,
+    dimension: String,
+    layer_id: i32,
+}
+
+struct MapPin {
+    at: [f32; 2],
+    waypoint: Waypoint,
+}
+
+struct RenderedPins {
+    view: PinView,
+    owner: public_waypoint_editor::Owner,
+    pins: Vec<MapPin>,
+}
+
+fn pin_view(viewer: &Viewer, rect: [f32; 4]) -> PinView {
+    PinView {
+        rect,
+        center: viewer.center,
+        bpp: viewer.bpp,
+        dimension: viewer.dimension.clone(),
+        layer_id: viewer.layer_id,
+    }
+}
+
+fn visible_pins(scope: &str, view: &PinView, aspect: f64) -> Vec<MapPin> {
+    client_state::state(|c| {
+        if c.scope != scope {
+            return Vec::new();
+        }
+        let Some(store) = &c.waypoints else {
+            return Vec::new();
+        };
+        store.all(scope).into_iter()
             .filter(|w| w.dimension == view.dimension)
             .filter_map(|w| {
-                let at = project(rect, view.center, view.bpp, view.aspect, [w.position[0], w.position[2]])?;
-                Some((at, w.kind, w.color, w.name.clone()))
+                let at = project(view.rect, view.center, view.bpp, aspect, [w.position[0], w.position[2]])?;
+                Some(MapPin { at, waypoint: w.clone() })
             })
-            .take(96).collect::<Vec<_>>()
-    });
-    if visible.is_empty() { return; }
+            .take(96)
+            .collect()
+    })
+}
+
+fn pin_hit(at: [f32; 2], mouse: [f32; 2]) -> bool {
+    (mouse[0] - at[0]).abs() <= 6.0 && (mouse[1] - at[1]).abs() <= 6.0
+}
+
+fn unique_pin(pins: &[MapPin], rect: [f32; 4], mouse: [f32; 2]) -> Option<&Waypoint> {
+    if !style::contains(rect, mouse) {
+        return None;
+    }
+    let mut hits = pins.iter().filter(|pin| pin_hit(pin.at, mouse));
+    let first = hits.next()?;
+    hits.next().is_none().then_some(&first.waypoint)
+}
+
+fn pins(ui: &mut Ui<'_>, rect: [f32; 4], visible: &[MapPin], mouse: [f32; 2]) {
+    if visible.is_empty() {
+        return;
+    }
     ui.canvas.push_clip(rect);
     let mut hover = None;
-    for ([x, y], kind, color, name) in visible {
+    for pin in visible {
+        let [x, y] = pin.at;
+        let w = &pin.waypoint;
         ui.fill([x - 6.0, y - 6.0, 12.0, 12.0], 0xcc101622);
-        ui.icon(crate::public_hud::icon(kind), [x - 5.0, y - 5.0, 10.0, 10.0], color);
-        if (mouse[0] - x).abs() <= 6.0 && (mouse[1] - y).abs() <= 6.0 {
-            hover = Some((x, y, name));
+        ui.icon(crate::public_hud::icon(w.kind), [x - 5.0, y - 5.0, 10.0, 10.0], w.color);
+        if style::contains(rect, mouse) && pin_hit(pin.at, mouse) {
+            hover = Some((x, y, w.name.as_str()));
         }
     }
     if let Some((x, y, name)) = hover {
-        let label = ui.clip(&name, rect[2] - 12.0);
+        let label = ui.clip(name, rect[2] - 12.0);
         let width = ui.width(&label) + 8.0;
         let left = (x - width * 0.5).min(rect[0] + rect[2] - width).max(rect[0]);
         let top = if y - rect[1] < 24.0 { y + 8.0 } else { y - 24.0 };
@@ -753,12 +911,15 @@ fn pins(ui: &mut Ui<'_>, rect: [f32; 4], view: &Snapshot, mouse: [f32; 2]) {
 
 fn paint(
     ui: &mut Ui<'_>,
-    rect: [f32; 4],
     size: [f32; 2],
     snapshot: &Snapshot,
+    markers: (&[MapPin], bool),
+    observed_claims: &[model::OverlayRect],
     language: Language,
     mouse: [f32; 2],
 ) {
+    let rect = snapshot.pin_view.rect;
+    let (visible_pins, edit_hint) = markers;
     let [w, h] = size;
     ui.fill([0.0, 0.0, w, h], 0xf0141a26);
     let title = language.text("Исследованная карта", "Explored map");
@@ -802,7 +963,11 @@ fn paint(
             [VIEW_SIZE as i32, VIEW_SIZE as i32],
             0xffffffff,
         );
-        pins(ui, rect, snapshot, mouse);
+        for claim in observed_claims {
+            ui.fill(claim.rect, claim.color);
+        }
+        paint_last_death(ui, rect, snapshot, language);
+        pins(ui, rect, visible_pins, mouse);
         if snapshot.dimension == snapshot.live_dimension
             && let Some(at) = project(rect, snapshot.center, snapshot.bpp, snapshot.aspect, snapshot.player)
         {
@@ -860,10 +1025,14 @@ fn paint(
         ui.canvas.text(text, at, 0xffdbe6f2, false);
     }
     let _ = ui.canvas.pop();
-    let hint = language.text(
-        "Перетаскивание — сдвиг · Колесо — масштаб · C — к игроку · Tab — измерение · Esc — закрыть",
-        "Drag to pan · Wheel to zoom · C recenter · Tab stored dimension · Esc close",
-    );
+    let hint = if edit_hint {
+        language.text("ПКМ по метке — редактировать", "Right-click the waypoint to edit")
+    } else {
+        language.text(
+            "Перетаскивание — сдвиг · Колесо — масштаб · C — к игроку · Tab — измерение · Esc — закрыть",
+            "Drag to pan · Wheel to zoom · C recenter · Tab stored dimension · Esc close",
+        )
+    };
     let hint = ui.clip(hint, (w - 32.0).max(40.0));
     ui.text(&hint, [16.0, h - 28.0], style::MUTED, 1.0);
     if let Some(warning) = &snapshot.warning {
@@ -872,20 +1041,50 @@ fn paint(
     }
 }
 
-/// `screen_mouse_button_pressed_pre`: left drag inside the map, close button, else consume.
+fn edit_pin(host: &mut dyn ClientHost, screen: &ScreenView<'_>, rect: [f32; 4]) {
+    if screen.rect[2] < 240.0 || screen.rect[3] < 200.0 {
+        return;
+    }
+    let Some(dimension) = host.local_player().and_then(|p| p.dimension(host).map(|d| d.to_string())) else {
+        return;
+    };
+    let candidate = state(|s| {
+        let viewer = s.viewer.as_ref()?;
+        let frame = viewer.rendered_pins.as_ref()?;
+        if viewer.dragging || viewer.live_dimension != dimension
+            || frame.view != pin_view(viewer, rect)
+            || !accepted_matches(viewer, s.texture, &desired_query(viewer, viewer.map_aspect))
+        {
+            return None;
+        }
+        let original = unique_pin(&frame.pins, rect, screen.mouse)?.clone();
+        Some((frame.owner.clone(), original))
+    });
+    if let Some((owner, original)) = candidate
+        && crate::public_menu::edit_waypoint_from_map(host, owner, original)
+    {
+        clear_viewer(host);
+    }
+}
+
+/// `screen_mouse_button_pressed_pre`: pan, edit a shown waypoint, or close.
 pub fn pressed(host: &mut dyn ClientHost, screen: &ScreenView<'_>, button: i32) -> bool {
     if !active(&*host, screen) {
         return false;
     }
+    let size = [screen.rect[2], screen.rect[3]];
+    let rect = map_rect(size);
+    if button == 1 {
+        edit_pin(host, screen, rect);
+        return true;
+    }
     if button != 0 {
         return true;
     }
-    let size = [screen.rect[2], screen.rect[3]];
     if style::contains(close_rect(size), screen.mouse) {
         close_viewer(host);
         return true;
     }
-    let rect = map_rect(size);
     state(|s| {
         if let Some(v) = s.viewer.as_mut() {
             v.dragging = style::contains(rect, screen.mouse);
@@ -1066,6 +1265,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn last_death_uses_the_authoritative_dimension_and_block_center() {
+        let death = mod_api::GlobalPos::new(
+            Identifier::parse("minecraft:the_nether").unwrap(),
+            mod_api::BlockPos::new(-8, 41, 12),
+        );
+        let point = last_death_point(&death, "minecraft:the_nether").unwrap();
+        assert_eq!(point, [-7.5, 12.5]);
+        assert_eq!(last_death_point(&death, "minecraft:overworld"), None);
+        let rect = [10.0, 20.0, 256.0, 128.0];
+        assert_eq!(project(rect, point, 1.0, 2.0, point), Some([138.0, 84.0]));
+        assert_eq!(project(rect, [500.0, 500.0], 1.0, 2.0, point), None);
+    }
+
+    #[test]
     fn map_projection_tracks_pan_zoom_and_clips_invalid_points() {
         let rect = [10.0, 20.0, 256.0, 128.0];
         let at = |center, bpp, point| project(rect, center, bpp, 2.0, point);
@@ -1073,6 +1286,28 @@ mod tests {
         assert_eq!(at([0.0; 2], 2.0, [256.0, -128.0]), Some([266.0, 20.0]));
         assert_eq!(at([0.0; 2], 1.0, [256.0, -128.0]), None);
         assert_eq!(at([0.0; 2], 1.0, [f64::NAN, 1.0]), None);
+    }
+
+    #[test]
+    fn waypoint_hit_requires_a_unique_shown_pin_inside_the_map() {
+        let rect = [10.0, 20.0, 80.0, 80.0];
+        let pin = |id, at| MapPin {
+            at,
+            waypoint: Waypoint {
+                id,
+                name: format!("Pin {id}"),
+                dimension: "minecraft:overworld".into(),
+                position: [0.0, 64.0, 0.0],
+                color: 0xffcc55,
+                kind: crate::waypoints::MarkerKind::Pin,
+            },
+        };
+        let pins = [pin(5, [10.0, 50.0]), pin(6, [19.0, 50.0])];
+        assert_eq!(unique_pin(&pins, rect, [11.0, 50.0]).map(|w| w.id), Some(5));
+        assert_eq!(unique_pin(&pins, rect, [24.0, 50.0]).map(|w| w.id), Some(6));
+        for mouse in [[7.0, 50.0], [15.0, 50.0], [50.0, 50.0], [f32::NAN, 50.0]] {
+            assert!(unique_pin(&pins, rect, mouse).is_none());
+        }
     }
 
     #[test]
@@ -1203,6 +1438,7 @@ mod tests {
             dimensions: Vec::new(),
             warning: None,
             shown: None,
+            rendered_pins: None,
         };
         assert!(viewer_matches(
             &viewer,
@@ -1274,6 +1510,7 @@ mod tests {
             dimensions: Vec::new(),
             warning: None,
             shown: None,
+            rendered_pins: None,
         }
     }
 

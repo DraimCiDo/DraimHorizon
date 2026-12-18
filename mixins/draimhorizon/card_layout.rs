@@ -3,7 +3,7 @@
 // The cache is keyed by the structural inputs of the layout (not by a hash alone): a hash only
 // selects a bucket and the stored inputs are compared before rows are reused.
 use super::{
-    claim_borders_chat_feed::{self as model, AuctionNotice, Entry, Kind},
+    claim_borders_chat_feed::{self as model, AuctionNotice, Entry, Kind, Staff},
     claim_borders_chat_preferences::PresenceStyle,
 };
 use claim_borders_relay_client::translation::Language;
@@ -58,6 +58,7 @@ struct Key {
     ui_ru: bool,
     width: u32,
     auction: Option<AuctionNotice>,
+    staff: Option<Staff>,
     name: String,
     original: String,
     translated: Option<String>,
@@ -75,6 +76,7 @@ pub struct Inputs<'a> {
     ui_ru: bool,
     width: u32,
     auction: Option<AuctionNotice>,
+    staff: Option<Staff>,
     name: &'a str,
     original: &'a str,
     translated: Option<&'a str>,
@@ -123,6 +125,7 @@ impl<'a> Inputs<'a> {
             ui_ru: ctx.ui_language == Language::Russian,
             width: width.to_bits(),
             auction: e.auction,
+            staff: e.staff,
             name: &e.name,
             original: &e.original,
             translated,
@@ -143,6 +146,7 @@ impl<'a> Inputs<'a> {
             self.ui_ru,
             self.width,
             auction,
+            self.staff,
         )
             .hash(&mut h);
         self.content.hash(&mut h);
@@ -159,6 +163,7 @@ impl<'a> Inputs<'a> {
             && self.ui_ru == key.ui_ru
             && self.width == key.width
             && self.auction == key.auction
+            && self.staff == key.staff
             && self.name == key.name
             && self.original == key.original
             && self.translated == key.translated.as_deref()
@@ -175,6 +180,7 @@ impl<'a> Inputs<'a> {
             ui_ru: self.ui_ru,
             width: self.width,
             auction: self.auction,
+            staff: self.staff,
             name: self.name.to_owned(),
             original: self.original.to_owned(),
             translated: self.translated.map(str::to_owned),
@@ -316,7 +322,12 @@ pub fn label(entry: &Entry, ui_language: Language) -> Cow<'_, str> {
     if let Some(notice) = entry.auction {
         notice.label_in(ui_language).into()
     } else if let Kind::Whisper(direction) = entry.kind {
-        format!("{} {}", direction.label_in(ui_language), entry.name).into()
+        format!(
+            "{} {}",
+            direction.label_in(ui_language),
+            entry.sender_label(ui_language)
+        )
+        .into()
     } else if let Kind::Notice(notice) = entry.kind {
         notice.label(ui_language).into()
     } else if entry.kind == Kind::TeamMessage {
@@ -329,7 +340,7 @@ pub fn label(entry: &Entry, ui_language: Language) -> Cow<'_, str> {
     } else if entry.name.is_empty() {
         ui_language.text("Система", "System").into()
     } else {
-        entry.name.as_str().into()
+        entry.sender_label(ui_language)
     }
 }
 
@@ -449,6 +460,25 @@ mod tests {
     }
     fn wide(s: &str) -> f32 {
         s.chars().count() as f32 * 9.0
+    }
+
+    #[test]
+    fn staff_badges_have_a_separate_cache_key_and_localized_sender_label() {
+        let feed = feed();
+        let plain = &feed.entries[0];
+        let mut official = plain.clone();
+        official.staff = Some(Staff::Mod);
+        let (mut cache, builds) = (Cache::default(), Cell::new(0));
+        let no_badge = rows(&mut cache, plain, &ctx(), FONT, 400.0, &narrow, &builds);
+        let mod_badge = rows(&mut cache, &official, &ctx(), FONT, 400.0, &narrow, &builds);
+        assert!(no_badge[0].starts_with("Alex: "));
+        assert!(mod_badge[0].starts_with("[Mod] Alex: "));
+        assert_eq!(builds.get(), 2);
+        official.staff = Some(Staff::Admin);
+        assert_eq!(label(&official, Language::Russian), "[Админ] Alex");
+        let admin_badge = rows(&mut cache, &official, &ctx(), FONT, 400.0, &narrow, &builds);
+        assert!(admin_badge[0].starts_with("[Admin] Alex: "));
+        assert_eq!(builds.get(), 3);
     }
 
     #[test]
