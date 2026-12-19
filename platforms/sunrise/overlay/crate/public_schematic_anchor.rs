@@ -33,35 +33,20 @@ pub fn submit(host: &dyn ClientHost, view: &WorldRenderView<'_>, draw: &mut dyn 
     if !host.on("draimhorizon") || !host.playing() || host.hud_mode() != HudMode::AllVisible {
         return;
     }
-    let Some(player) = host.local_player() else {
+    let Some(world) = public_schematic_keys::current_world(host) else {
         return;
     };
-    let Some(server) = host
-        .client_session()
-        .client_server()
-        .and_then(|s| s.address)
-    else {
-        return;
-    };
-    let Some(dim) = player.dimension(host) else {
-        return;
-    };
-    if dim.to_string() != view.camera.dimension {
+    if world.dimension != view.camera.dimension {
         return;
     }
-    let scope = format!("{server}#{dim}");
-    let owner = (player.uuid(), player.entity().epoch().get());
-    let Some((origin, rotation)) = public_schematic_keys::selected_anchor(owner, &scope) else {
+    let Some((origin, rotation)) = public_schematic_keys::selected_anchor(&world) else {
         return;
     };
     if !visible(origin, view.camera_position(), view.sections) {
         return;
     }
-    let Some(level) = player.level(host) else {
-        return;
-    };
     if host
-        .chunk(level, [origin[0].div_euclid(16), origin[2].div_euclid(16)])
+        .chunk(world.level, [origin[0].div_euclid(16), origin[2].div_euclid(16)])
         .is_none()
     {
         return;

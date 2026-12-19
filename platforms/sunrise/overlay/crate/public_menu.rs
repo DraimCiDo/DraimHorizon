@@ -688,7 +688,7 @@ fn paint_schematics(
         ui.text(l.text("Войдите в мир.", "Join a world."), [left, top], style::MUTED, 1.0);
         return;
     };
-    let files_available = !crate::TEST_PREVIEW && panel.world.has_placement_scope();
+    let files_available = !crate::TEST_PREVIEW && panel.world.placement_scope().is_some();
     let cols = if files_available { 3.0 } else { 2.0 };
     let width = (inner - (cols - 1.0) * 4.0) / cols;
     for (i, (name, tools)) in [(l.text("Размещения", "Placements"), false), (l.text("Инструменты", "Tools"), true)].into_iter().enumerate() {
@@ -731,10 +731,10 @@ fn paint_schematics(
         ]
     } else {
         let Some(placements) = panel.placements.as_ref() else {
-            let message = if panel.world.has_placement_scope() {
+            let message = if panel.world.placement_scope().is_some() {
                 l.text("Ожидаем список сохранённых схем.", "Waiting for saved placements.")
             } else {
-                l.text("Размещения доступны на сервере.", "Saved placements are available on a server.")
+                l.text("Одиночные размещения доступны в Sunrise Full.", "Single-player placements require Sunrise Full.")
             };
             ui.text(&ui.clip(message, inner), [left, top], style::MUTED, 1.0);
             return;

@@ -8,47 +8,9 @@ use crate::{
     ui_canvas::Ui,
     ui_style::{self as style, Icon},
 };
-use mod_api::{ClientHost, DrawContext, HudMode, LevelRef};
+use mod_api::{ClientHost, DrawContext, HudMode};
+pub(crate) use keys::World;
 use std::sync::{Mutex, mpsc};
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct World {
-    owner: (u128, u64),
-    level: LevelRef,
-    dimension: String,
-    world: String,
-    local: bool,
-}
-impl World {
-    pub(crate) fn has_placement_scope(&self) -> bool {
-        !self.local
-    }
-    fn placement_scope(&self) -> Option<String> {
-        (!self.local).then(|| format!("{}#{}", self.world, self.dimension))
-    }
-}
-fn world(host: &dyn ClientHost) -> Option<World> {
-    if !host.on("draimhorizon") {
-        return None;
-    }
-    let player = host.local_player()?;
-    let server = host.client_session().client_server()?;
-    let name = if server.integrated_local {
-        server.save_folder?
-    } else {
-        server.address?
-    };
-    if name.is_empty() {
-        return None;
-    }
-    Some(World {
-        owner: (player.uuid(), player.entity().epoch().get()),
-        level: player.level(host)?,
-        dimension: player.dimension(host)?.to_string(),
-        world: name.to_owned(),
-        local: server.integrated_local,
-    })
-}
 
 pub(crate) struct Snapshot {
     pub(crate) world: World,
@@ -60,10 +22,8 @@ fn visible_selection(host: &dyn ClientHost) -> Option<Key> {
     ghost::selection(host).filter(|key| crate::schematic::safe_filename(&key.placement.file))
 }
 pub(crate) fn snapshot(host: &dyn ClientHost) -> Option<Snapshot> {
-    let world = world(host)?;
-    let placements = world
-        .placement_scope()
-        .and_then(|scope| keys::menu_placements(world.owner, &scope));
+    let world = keys::current_world(host)?;
+    let placements = keys::menu_placements(&world);
     let files = local_files(&world);
     Some(Snapshot {
         world,
@@ -112,7 +72,7 @@ fn local_files(world: &World) -> Files {
 }
 pub(crate) fn scan_files(host: &dyn ClientHost, expected: &World) -> Result<(), String> {
     let l = public_chat::settings(host).language;
-    if crate::TEST_PREVIEW || !expected.has_placement_scope() || world(host).as_ref() != Some(expected) {
+    if crate::TEST_PREVIEW || expected.placement_scope().is_none() || keys::current_world(host).as_ref() != Some(expected) {
         return Err(changed(l));
     }
     let _ = local_files(expected);
@@ -132,7 +92,7 @@ pub(crate) fn scan_files(host: &dyn ClientHost, expected: &World) -> Result<(), 
 }
 pub(crate) fn create(host: &dyn ClientHost, expected: &World, file: &str) -> Result<String, String> {
     let l = public_chat::settings(host).language;
-    if crate::TEST_PREVIEW || !expected.has_placement_scope() || world(host).as_ref() != Some(expected)
+    if crate::TEST_PREVIEW || expected.placement_scope().is_none() || keys::current_world(host).as_ref() != Some(expected)
         || !matches!(local_files(expected), Files::Ready(files) if files.iter().any(|name| name == file))
     {
         return Err(changed(l));
@@ -152,11 +112,9 @@ pub(crate) fn select(
     expected: &World,
     choice: &MenuPlacement,
 ) -> Result<(), String> {
-    let current = world(host);
+    let current = keys::current_world(host);
     if current.as_ref() == Some(expected)
-        && expected
-            .placement_scope()
-            .is_some_and(|scope| keys::choose_menu_placement(expected.owner, &scope, choice))
+        && keys::choose_menu_placement(expected, choice)
     {
         Ok(())
     } else {
@@ -183,7 +141,7 @@ fn changed(l: Language) -> String {
 impl Tool {
     pub(crate) fn run(self, host: &mut dyn ClientHost, expected: &World) -> Result<String, String> {
         let l = public_chat::settings(host).language;
-        if world(host).as_ref() != Some(expected) {
+        if keys::current_world(host).as_ref() != Some(expected) {
             return Err(changed(l));
         }
         let result = match self {
@@ -270,12 +228,12 @@ pub(crate) fn sample() -> Snapshot {
     Snapshot {
         world: World {
             owner: (1, 5),
-            level: LevelRef::new(
+            level: mod_api::LevelRef::new(
                 mod_api::WorldEpoch::new(5),
                 mod_api::DimensionKey::OVERWORLD,
             ),
             dimension: "minecraft:overworld".into(),
-            world: "server".into(),
+            scope: "server#minecraft:overworld".into(),
             local: false,
         },
         placements: Some(Vec::new()),
@@ -288,14 +246,18 @@ pub(crate) fn sample() -> Snapshot {
 mod tests {
     use super::*;
     #[test]
-    fn placement_scope_cannot_cross_the_integrated_save_boundary() {
+    fn supported_local_and_remote_worlds_have_distinct_placement_scopes() {
         let mut world = sample().world;
         assert_eq!(
-            world.placement_scope().as_deref(),
+            world.placement_scope(),
             Some("server#minecraft:overworld")
         );
         world.local = true;
-        assert!(world.placement_scope().is_none());
+        world.scope = "local://00000000000000000000000000000001/server#minecraft:overworld".into();
+        assert_eq!(
+            world.placement_scope(),
+            (!crate::TEST_PREVIEW).then_some(world.scope.as_str())
+        );
         assert_eq!(label("house\n.litematic"), "house.litematic");
         assert_eq!(label(&"я".repeat(200)).chars().count(), 96);
     }

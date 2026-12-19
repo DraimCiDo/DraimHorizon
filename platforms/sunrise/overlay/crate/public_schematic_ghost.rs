@@ -117,16 +117,9 @@ fn selected(host: &dyn ClientHost) -> Option<Key> {
 
 /// Command callbacks can run with the chat screen still open.
 pub(crate) fn selection(host: &dyn ClientHost) -> Option<Key> {
-    if !host.on("draimhorizon") {
-        return None;
-    }
-    let player = host.local_player()?;
-    let server = host.client_session().client_server()?.address?;
-    let dimension = player.dimension(host)?;
-    let owner = (player.uuid(), player.entity().epoch().get());
-    let placement =
-        public_schematic_keys::selected_placement(owner, &format!("{server}#{dimension}"))?;
-    Some(Key { owner, placement })
+    let world = public_schematic_keys::current_world(host)?;
+    let placement = public_schematic_keys::selected_placement(&world)?;
+    Some(Key { owner: world.owner, placement })
 }
 
 pub(crate) fn directory(host: &dyn ClientHost) -> PathBuf {

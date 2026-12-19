@@ -1,6 +1,6 @@
 //! Public key edges share the selected placement with the native schematic menu.
 use crate::schematic_places as model;
-use mod_api::{ClientHost, LevelRef};
+use mod_api::{ClientHost, ClientServer, LevelRef};
 use std::{io::{Read, Write}, path::PathBuf, sync::{Mutex, mpsc}};
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -16,7 +16,7 @@ struct State {
     pending: Option<mpsc::Receiver<Result<(u64, Places), String>>>,
     error: Option<String>,
     creation: bool,
-    world: Option<(LevelRef, String)>,
+    world: Option<World>,
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -88,20 +88,62 @@ fn observe_owner(s: &mut State, owner: Option<(u128, u64)>, keys: [bool; 10]) {
 }
 pub fn reset() { state(|s| { observe_owner(s, None, [false; 10]); observe_world(s, None); s.keys = [false; 10]; }); }
 
-fn observe_world(s: &mut State, world: Option<(LevelRef, String)>) {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct World {
+    pub(crate) owner: (u128, u64),
+    pub(crate) level: LevelRef,
+    pub(crate) local: bool,
+    pub(crate) dimension: String,
+    pub(crate) scope: String,
+}
+impl World {
+    pub(crate) fn placement_scope(&self) -> Option<&str> {
+        (!self.local || !crate::TEST_PREVIEW).then_some(self.scope.as_str())
+    }
+    fn matches(&self, s: &State) -> bool {
+        s.owner == Some(self.owner) && (!self.local || s.world.as_ref() == Some(self))
+    }
+}
+fn observe_world(s: &mut State, world: Option<World>) {
     if s.world != world {
+        if s.world.as_ref().is_some_and(|world| world.local)
+            || world.as_ref().is_some_and(|world| world.local)
+        {
+            s.places.active = None;
+        }
         s.world = world;
         s.revision = s.revision.wrapping_add(1);
     }
 }
-fn current_world(host: &dyn ClientHost) -> Option<(LevelRef, String)> {
-    let player = host.local_player()?;
-    let server = host.client_session().client_server()?;
-    if server.integrated_local {
+fn scope_for(server: ClientServer<'_>, uuid: u128, dimension: &str) -> Option<String> {
+    if !server.integrated_local {
+        let address = server.address.filter(|address| !address.is_empty() && !address.starts_with("local://"))?;
+        return Some(format!("{address}#{dimension}"));
+    }
+    let folder = server.save_folder.filter(|folder| {
+        !folder.trim().is_empty()
+            && !matches!(*folder, "." | "..")
+            && !folder.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))
+    })?;
+    let folder = folder.replace('%', "%25").replace('#', "%23").replace(':', "%3a");
+    let scope = format!("local://{uuid:032x}/{folder}#{dimension}");
+    (scope.len() <= 512).then_some(scope)
+}
+pub(crate) fn current_world(host: &dyn ClientHost) -> Option<World> {
+    if !host.on("draimhorizon") {
         return None;
     }
-    let address = server.address?;
-    Some((player.level(host)?, format!("{address}#{}", player.dimension(host)?)))
+    let player = host.local_player()?;
+    let server = host.client_session().client_server()?;
+    let owner = (player.uuid(), player.entity().epoch().get());
+    let dimension = player.dimension(host)?.to_string();
+    Some(World {
+        owner,
+        level: player.level(host)?,
+        local: server.integrated_local,
+        scope: scope_for(server, owner.0, &dimension)?,
+        dimension,
+    })
 }
 fn new_placement(scope: &str, file: &str, pos: [f64; 3]) -> Option<model::Placement> {
     if scope.is_empty() || scope.len() > 512 || scope.chars().any(char::is_control)
@@ -175,12 +217,12 @@ pub(crate) fn create_menu_placement(host: &dyn ClientHost, file: &str) -> Result
     if crate::TEST_PREVIEW {
         return Err("New local placements require Sunrise Full.".into());
     }
-    let (level, scope) = current_world(host).ok_or("Join a supported world first.")?;
+    let expected = current_world(host).ok_or("Join a supported world first.")?;
+    let scope = expected.placement_scope().ok_or("Join a supported world first.")?;
     let player = host.local_player().ok_or("Player unavailable.")?;
-    let owner = (player.uuid(), player.entity().epoch().get());
+    let owner = expected.owner;
     let pos = player.entity().position(host).ok_or("Player position unavailable.")?;
-    let placement = new_placement(&scope, file, pos).ok_or("Invalid schematic name or position.")?;
-    let expected = (level, scope);
+    let placement = new_placement(scope, file, pos).ok_or("Invalid schematic name or position.")?;
     let path = path(host);
     let root = crate::public_schematic_ghost::directory(host);
     let (revision, before) = state(|s| {
@@ -219,14 +261,17 @@ pub(crate) fn create_menu_placement(host: &dyn ClientHost, file: &str) -> Result
 }
 
 /// Return only geometry inputs. The renderer never reads a file or holds this lock across a host call.
-pub fn selected_anchor(owner: (u128, u64), scope: &str) -> Option<([i32; 3], u8)> {
-    state(|s| anchor(s, owner, scope))
+pub(crate) fn selected_anchor(world: &World) -> Option<([i32; 3], u8)> {
+    state(|s| selection(s, world).map(|p| (p.origin, p.rotation)))
 }
-fn anchor(s: &State, owner: (u128, u64), scope: &str) -> Option<([i32; 3], u8)> {
-    placement(s, owner, scope).map(|p| (p.origin, p.rotation))
+pub(crate) fn selected_placement(world: &World) -> Option<model::Placement> {
+    state(|s| selection(s, world).cloned())
 }
-pub(crate) fn selected_placement(owner: (u128, u64), scope: &str) -> Option<model::Placement> {
-    state(|s| placement(s, owner, scope).cloned())
+fn selection<'a>(s: &'a State, world: &World) -> Option<&'a model::Placement> {
+    if !world.matches(s) {
+        return None;
+    }
+    placement(s, world.owner, world.placement_scope()?)
 }
 fn placement<'a>(s: &'a State, owner: (u128, u64), scope: &str) -> Option<&'a model::Placement> {
     if s.owner != Some(owner) || !s.places.loaded { return None; }
@@ -261,11 +306,15 @@ fn choose(s: &mut State, owner: (u128, u64), scope: &str, choice: &MenuPlacement
     s.revision = s.revision.wrapping_add(1);
     true
 }
-pub(crate) fn menu_placements(owner: (u128, u64), scope: &str) -> Option<Vec<MenuPlacement>> {
-    state(|s| menu_entries(s, owner, scope))
+pub(crate) fn menu_placements(world: &World) -> Option<Vec<MenuPlacement>> {
+    state(|s| {
+        if !world.matches(s) { return None; }
+        menu_entries(s, world.owner, world.placement_scope()?)
+    })
 }
-pub(crate) fn choose_menu_placement(owner: (u128, u64), scope: &str, choice: &MenuPlacement) -> bool {
-    if !state(|s| choose(s, owner, scope, choice)) { return false; }
+pub(crate) fn choose_menu_placement(world: &World, choice: &MenuPlacement) -> bool {
+    let Some(scope) = world.placement_scope() else { return false; };
+    if !state(|s| world.matches(s) && choose(s, world.owner, scope, choice)) { return false; }
     crate::public_schematic_ghost::retry();
     true
 }
@@ -273,16 +322,16 @@ pub fn command(host: &mut dyn ClientHost, invocation: &mod_api::CommandInvocatio
     let args = invocation.arguments.iter().find_map(|arg| match &arg.value {
         mod_api::CommandArgumentValue::String(value) if arg.name == "args" => Some(value.as_str()), _ => None,
     }).unwrap_or("");
-    let server = host.client_session().client_server().and_then(|s| s.address)?;
-    let dimension = host.local_player()?.dimension(host)?.to_string();
-    let scope = format!("{server}#{dimension}");
+    let world = current_world(host)?;
+    let scope = world.placement_scope()?;
     if args.trim() == "status" { return crate::public_schematic_ghost::status(host); }
     if args.trim() == "verify" { return crate::public_schematic_verify::command(host); }
     let selected = args.trim().parse::<usize>().ok().and_then(|n| n.checked_sub(1));
     let lines = state(|s| {
-        if !s.places.loaded { return vec!["Placements are loading. Try again after joining the world.".to_owned()]; }
+        if !s.places.loaded || (world.local && !world.matches(s)) { return vec!["Placements are loading. Try again after joining the world.".to_owned()]; }
         let visible: Vec<_> = s.places.list.iter().enumerate()
-            .filter(|(_, p)| p.scope == scope).map(|(i, p)| (i, p.file.clone())).collect();
+            .filter(|(_, p)| p.scope == scope && (!world.local || selectable(p, scope)))
+            .map(|(i, p)| (i, p.file.clone())).collect();
         if let Some((index, _)) = selected.and_then(|i| visible.get(i)) {
             s.places.active = Some(*index); s.revision = s.revision.wrapping_add(1);
         }
@@ -324,7 +373,7 @@ pub fn tick(host: &mut dyn ClientHost) {
     let playing = host.on("draimhorizon") && host.playing() && host.window_focused()
         && host.is_mouse_grabbed() && !host.is_paused() && !host.reload_overlay_visible()
         && host.mod_screen().is_none() && host.observed_screen_id().is_none();
-    let world = (!crate::TEST_PREVIEW && host.on("draimhorizon")).then(|| current_world(host)).flatten();
+    let world = current_world(host);
     let keys = KEYS.map(|id| host.mod_key_mapping("draimhorizon", id).ok()
         .and_then(|k| k.is_down(host).ok()).unwrap_or(false));
     let (fresh, created) = state(|s| {
@@ -332,7 +381,7 @@ pub fn tick(host: &mut dyn ClientHost) {
             s.path = Some(path.clone()); s.places = Places::default(); s.revision = s.revision.wrapping_add(1);
         }
         observe_owner(s, current, keys);
-        observe_world(s, world);
+        observe_world(s, world.as_ref().filter(|_| !crate::TEST_PREVIEW).cloned());
         let mut created = false;
         let fresh = edges(&mut s.keys, keys, playing);
         if let Some(rx) = &s.pending {
@@ -363,21 +412,24 @@ pub fn tick(host: &mut dyn ClientHost) {
     }
     if !playing { return; }
     let Some(player) = host.local_player() else { return; };
-    let Some(server) = host.client_session().client_server().and_then(|s| s.address) else { return; };
-    let Some(dimension) = player.dimension(host) else { return; };
-    let scope = format!("{server}#{dimension}");
+    let Some(world) = world else { return; };
+    let Some(scope) = world.placement_scope() else { return; };
     let Some(position) = player.entity().position(host) else { return; };
     let mut feet = position.map(|x| x.floor().clamp(i32::MIN as f64, i32::MAX as f64) as i32);
-    let block = player.level(host).and_then(|l| l.block_state(host, feet))
-        .and_then(|b| host.block_state_string(b));
+    let block = world.level.block_state(host, feet).and_then(|b| host.block_state_string(b));
     if block.as_deref().is_some_and(|b| b.starts_with("minecraft:farmland") || b.starts_with("minecraft:dirt_path"))
         && position[1] - f64::from(feet[1]) > 0.8 { feet[1] = feet[1].saturating_add(1); }
-    let Some(yaw) = crate::frame_bridge::snapshot(host).map(|s| s.yaw) else { return; };
+    let yaw = if world.local {
+        player.entity().rotation(host).map(|[yaw, _]| yaw)
+    } else {
+        crate::frame_bridge::snapshot(host).map(|s| s.yaw)
+    };
+    let Some(yaw) = yaw.filter(|yaw| yaw.is_finite()) else { return; };
     let shift = player.is_secondary_use_active(host) == Some(true);
     let job = state(|s| {
-        if s.pending.is_some() { return None; }
+        if s.pending.is_some() || !world.matches(s) { return None; }
         let mut next = s.places.clone();
-        if next.loaded && (!fresh.iter().any(|k| *k) || !edit(&mut next, &scope, fresh, feet, yaw, shift)) { return None; }
+        if next.loaded && (!fresh.iter().any(|k| *k) || !edit(&mut next, scope, fresh, feet, yaw, shift)) { return None; }
         Some((s.revision, s.places.clone(), next))
     });
     let Some((revision, before, next)) = job else { return; };
@@ -424,18 +476,18 @@ mod tests {
     fn selection_is_scoped_and_reconnect_does_not_change_saved_placements() {
         let owner = (10, 7);
         let mut s = State { owner: Some(owner), places: sample(), ..State::default() };
-        assert_eq!(anchor(&s, owner, "server#dim"), Some(([0; 3], 8)));
-        assert_eq!(anchor(&s, owner, "other#dim"), None);
-        assert_eq!(anchor(&s, (11, 7), "server#dim"), None);
+        assert_eq!(placement(&s, owner, "server#dim").map(|p| (p.origin, p.rotation)), Some(([0; 3], 8)));
+        assert!(placement(&s, owner, "other#dim").is_none());
+        assert!(placement(&s, (11, 7), "server#dim").is_none());
         s.places.list[0].visible = false;
-        assert_eq!(anchor(&s, owner, "server#dim"), None);
+        assert!(placement(&s, owner, "server#dim").is_none());
         let saved = s.places.list.clone();
         let rev = s.revision;
         observe_owner(&mut s, Some((10, 8)), [true; 10]);
         assert_ne!(s.revision, rev);
         assert_eq!(s.places.active, None);
         assert_eq!(s.places.list, saved);
-        assert_eq!(anchor(&s, (10, 8), "server#dim"), None);
+        assert!(placement(&s, (10, 8), "server#dim").is_none());
     }
     #[test]
     fn menu_selects_only_displayed_current_safe_placements_and_can_clear() {
@@ -523,15 +575,116 @@ mod tests {
         let mut s = State::default();
         let first = LevelRef::new(mod_api::WorldEpoch::new(1), mod_api::DimensionKey::OVERWORLD);
         let same_dimension_new_level = LevelRef::new(mod_api::WorldEpoch::new(2), mod_api::DimensionKey::OVERWORLD);
-        observe_world(&mut s, Some((first, "same#dimension".into())));
+        let world = |level, scope: &str| World {
+            owner: (1, 1),
+            level,
+            local: false,
+            dimension: "minecraft:overworld".into(),
+            scope: scope.into(),
+        };
+        observe_world(&mut s, Some(world(first, "same#dimension")));
         let revision = s.revision;
-        observe_world(&mut s, Some((first, "same#dimension".into())));
+        observe_world(&mut s, Some(world(first, "same#dimension")));
         assert_eq!(s.revision, revision);
-        observe_world(&mut s, Some((same_dimension_new_level, "same#dimension".into())));
+        observe_world(&mut s, Some(world(same_dimension_new_level, "same#dimension")));
         assert_ne!(s.revision, revision);
         let revision = s.revision;
-        observe_world(&mut s, Some((same_dimension_new_level, "other#dimension".into())));
+        observe_world(&mut s, Some(world(same_dimension_new_level, "other#dimension")));
         assert_ne!(s.revision, revision);
+    }
+
+    fn integrated(save_folder: Option<&str>) -> ClientServer<'_> {
+        ClientServer {
+            name: Some("Workshop"),
+            address: None,
+            integrated_local: true,
+            is_lan: false,
+            save_folder,
+        }
+    }
+
+    #[test]
+    fn owned_save_keys_stay_distinct_from_each_other_and_from_legacy_server_rows() {
+        let dim = "minecraft:overworld";
+        let a = scope_for(integrated(Some("Workshop")), 42, dim).unwrap();
+        let same_save = ClientServer { name: Some("Renamed world"), ..integrated(Some("Workshop")) };
+        assert_eq!(scope_for(same_save, 42, dim), Some(a.clone()));
+        let b = scope_for(integrated(Some("Workshop-2")), 42, dim).unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, scope_for(integrated(Some("Workshop")), 43, dim).unwrap());
+        assert_ne!(a, scope_for(integrated(Some("Workshop")), 42, "minecraft:the_nether").unwrap());
+        let loopback = ClientServer {
+            address: Some("127.0.0.1:25565"),
+            integrated_local: false,
+            ..integrated(None)
+        };
+        let remote = scope_for(loopback, 42, dim).unwrap();
+        assert_eq!(remote, "127.0.0.1:25565#minecraft:overworld");
+        assert_ne!(remote, a);
+        assert_eq!(scope_for(ClientServer { address: Some("Server.Example:25565"), ..loopback }, 42, dim).unwrap(),
+            "Server.Example:25565#minecraft:overworld");
+        for bad in [None, Some(""), Some(" "), Some("."), Some(".."), Some("path/to/save"), Some("path\\save"), Some("bad\tname")] {
+            assert!(scope_for(ClientServer { address: loopback.address, ..integrated(bad) }, 42, dim).is_none());
+        }
+        let punctuated = scope_for(integrated(Some("Workshop#1:large")), 42, dim).unwrap();
+        let literal_percent = scope_for(integrated(Some("Workshop%231%3alarge")), 42, dim).unwrap();
+        assert!(punctuated.ends_with("/Workshop%231%3alarge#minecraft:overworld"));
+        assert_ne!(punctuated, literal_percent);
+        assert!(scope_for(ClientServer { address: Some("local://an-invalid-address"), ..loopback }, 42, dim).is_none());
+        assert_ne!(a, scope_for(integrated(Some("workshop")), 42, dim).unwrap());
+        let raw = "127.0.0.1:25565#minecraft:overworld\tOld.litematic\t1\t2\t3\t0\t1\r\n";
+        let local = new_placement(&a, "Local.litematic", [2.0, 64.0, -3.0]).unwrap();
+        let (after, next) = appended(raw, &decode(raw).unwrap(), local.clone()).unwrap();
+        assert!(after.starts_with(raw));
+        assert_eq!(model::stable_world(&a), a);
+        assert_eq!(decode(&after).unwrap().list, next.list);
+        assert!(selectable(&local, &a));
+        assert!(!selectable(&local, &remote) && !selectable(&local, &b));
+    }
+
+    #[test]
+    fn selected_local_placement_is_refused_when_live_level_or_save_changes() {
+        let dimension = "minecraft:overworld";
+        let world = |folder, epoch| World {
+            owner: (42, 1),
+            level: LevelRef::new(mod_api::WorldEpoch::new(epoch), mod_api::DimensionKey::OVERWORLD),
+            local: true,
+            dimension: dimension.into(),
+            scope: scope_for(integrated(Some(folder)), 42, dimension).unwrap(),
+        };
+        let a = world("Workshop", 1);
+        let b = world("Workshop-2", 1);
+        let reloaded = world("Workshop", 2);
+        let Some(scope) = a.placement_scope() else {
+            assert!(crate::TEST_PREVIEW);
+            return;
+        };
+        let mut s = State {
+            owner: Some(a.owner),
+            places: Places {
+                loaded: true,
+                list: vec![new_placement(scope, "Local.litematic", [2.0, 64.0, -3.0]).unwrap()],
+                active: None,
+            },
+            ..State::default()
+        };
+        observe_world(&mut s, Some(a.clone()));
+        let row = &menu_entries(&s, a.owner, scope).unwrap()[0];
+        assert!(choose(&mut s, a.owner, scope, row));
+        assert_eq!(selection(&s, &a).map(|p| p.origin), Some([2, 64, -3]));
+        assert!(selection(&s, &b).is_none());
+        assert!(selection(&s, &reloaded).is_none());
+
+        observe_world(&mut s, Some(reloaded.clone()));
+        assert!(selection(&s, &a).is_none());
+        assert!(selection(&s, &reloaded).is_none());
+        assert!(!choose(&mut s, reloaded.owner, scope, row));
+        let current = &menu_entries(&s, reloaded.owner, scope).unwrap()[0];
+        assert!(choose(&mut s, reloaded.owner, scope, current));
+        assert!(selection(&s, &reloaded).is_some());
+        observe_world(&mut s, None);
+        assert!(selection(&s, &reloaded).is_none());
+        assert_eq!(s.places.list.len(), 1);
     }
 
     #[test]

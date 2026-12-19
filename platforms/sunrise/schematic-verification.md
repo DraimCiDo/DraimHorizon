@@ -7,8 +7,12 @@ than the capture location. The client checks the file and preview limits before
 adding and selecting a saved placement. Existing files and placements are kept.
 Click **Files** again to refresh after a capture. To rerun a saved preview after
 rejoining, choose it under **Placements**. Use **Tools → Verify selected
-schematic** to compare it. This new Files action is not available in Test Preview
-or an integrated single-player save.
+schematic** to compare it. This Files action is available on multiplayer and
+in single-player worlds you opened yourself in Sunrise Full. In single player,
+placements are saved per account, save folder and dimension; renaming the
+world in-game does not move its placements. They are separate from server
+placements and do not import Horizon single-player placements. Test Preview
+does not support this Files action or single-player placements.
 
 Select a visible saved placement with `/horizonschematic <number>`, then type
 `/horizonschematic verify`. The client reads the same local schematic used by the
