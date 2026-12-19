@@ -1,5 +1,9 @@
 # История версий
 
+## 1.11.0
+
+- On the Sunrise explored map, press L to center the view on your last death in the dimension you are viewing. This does not change the dimension, height layer or zoom.
+
 ## 1.10.0
 
 - Sunrise Full can save, preview and verify local schematic placements in single-player worlds. Placements stay separate by account, save folder and dimension, and existing multiplayer placements are unchanged.

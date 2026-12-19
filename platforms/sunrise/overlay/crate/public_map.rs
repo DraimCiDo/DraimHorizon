@@ -792,6 +792,25 @@ fn last_death_point(death: &mod_api::GlobalPos, dimension: &str) -> Option<[f64;
     Some([f64::from(position.x) + 0.5, f64::from(position.z) + 0.5])
 }
 
+fn center_on_last_death(
+    viewer: &mut Viewer,
+    current: &Owner,
+    scope: &str,
+    live_dimension: &str,
+    death: Option<&mod_api::GlobalPos>,
+) {
+    if viewer.dragging
+        || !viewer_matches(viewer, current, scope)
+        || viewer.live_dimension != live_dimension
+    {
+        return;
+    }
+    if let Some(mut point) = death.and_then(|death| last_death_point(death, &viewer.dimension)) {
+        clamp_center(&mut point);
+        viewer.center = point;
+    }
+}
+
 fn paint_last_death(ui: &mut Ui<'_>, rect: [f32; 4], view: &Snapshot, language: Language) {
     let Some(at) = view.last_death.and_then(|point|
         project(rect, view.center, view.bpp, view.aspect, point))
@@ -1029,6 +1048,15 @@ fn paint(
         ui.canvas.text(text, at, 0xffdbe6f2, false);
     }
     let _ = ui.canvas.pop();
+    if h >= 200.0 && snapshot.last_death.is_some() {
+        let death_hint = language.text("L · К месту гибели", "L · Center on last death");
+        ui.text(
+            &ui.clip(death_hint, (w - 32.0).max(0.0)),
+            [16.0, h - 40.0],
+            style::MUTED,
+            1.0,
+        );
+    }
     let hint = if edit_hint {
         language.text("ПКМ по метке — редактировать", "Right-click the waypoint to edit")
     } else {
@@ -1155,7 +1183,7 @@ pub fn scrolled(host: &dyn ClientHost, screen: &ScreenView<'_>, amount: f64) -> 
 }
 
 /// `screen_key_pressed_pre`: keyboard read-only navigation and close.
-pub fn key(host: &mut dyn ClientHost, screen: &ScreenView<'_>, key: &str, _modifiers: u32) -> bool {
+pub fn key(host: &mut dyn ClientHost, screen: &ScreenView<'_>, key: &str, modifiers: u32) -> bool {
     if !active(&*host, screen) {
         return false;
     }
@@ -1173,6 +1201,23 @@ pub fn key(host: &mut dyn ClientHost, screen: &ScreenView<'_>, key: &str, _modif
                         let layer = layer_context_id(&v.prefs, live.head);
                         v.live_layer_id = layer;
                         v.layer_id = layer;
+                    }
+                });
+            }
+        }
+        "key.keyboard.l" if modifiers == 0 && host.window_focused() => {
+            if let Some(current) = owner(&*host)
+                && let Some(player) = host.local_player()
+                && let Some(live_dimension) = player.dimension(&*host)
+            {
+                let scope = session_scope();
+                let live_dimension = live_dimension.to_string();
+                let death = player.last_death_location(&*host);
+                state(|s| {
+                    if let Some(viewer) = s.viewer.as_mut() {
+                        center_on_last_death(
+                            viewer, &current, &scope, &live_dimension, death.as_ref(),
+                        );
                     }
                 });
             }
@@ -1280,6 +1325,109 @@ mod tests {
         let rect = [10.0, 20.0, 256.0, 128.0];
         assert_eq!(project(rect, point, 1.0, 2.0, point), Some([138.0, 84.0]));
         assert_eq!(project(rect, [500.0, 500.0], 1.0, 2.0, point), None);
+    }
+
+    #[test]
+    fn center_on_last_death_pans_only_the_current_view_after_rechecking_the_session() {
+        let mut viewer = sample_viewer();
+        viewer.dimension = "minecraft:the_nether".into();
+        viewer.layer_id = 4;
+        viewer.bpp = 3.0;
+        viewer.center = [30.0, 40.0];
+        let query = desired_query(&viewer, 1.0);
+        viewer.shown = Some(query.clone());
+        let owner = viewer.owner.clone();
+        let scope = viewer.scope.clone();
+        let live_dimension = viewer.live_dimension.clone();
+        let death = |dim: &str, x, z| mod_api::GlobalPos::new(
+            Identifier::parse(dim).unwrap(),
+            mod_api::BlockPos::new(x, 64, z),
+        );
+        let nether_death = death("minecraft:the_nether", -8, 12);
+        let overworld_death = death("minecraft:overworld", 8, 12);
+        let stale_owners = [
+            Owner { account: owner.account + 1, ..owner.clone() },
+            Owner { epoch: owner.epoch + 1, ..owner.clone() },
+            Owner { server: Some("other.example".into()), ..owner.clone() },
+        ];
+        for stale in &stale_owners {
+            center_on_last_death(&mut viewer, stale, &scope, &live_dimension, Some(&nether_death));
+        }
+        center_on_last_death(&mut viewer, &owner, "other scope", &live_dimension, Some(&nether_death));
+        center_on_last_death(&mut viewer, &owner, &scope, "minecraft:the_end", Some(&nether_death));
+        center_on_last_death(&mut viewer, &owner, &scope, &live_dimension, None);
+        center_on_last_death(&mut viewer, &owner, &scope, &live_dimension, Some(&overworld_death));
+        viewer.dragging = true;
+        center_on_last_death(&mut viewer, &owner, &scope, &live_dimension, Some(&nether_death));
+        assert!(desired_query(&viewer, 1.0) == query, "rejected action changed the query");
+        assert!(viewer.dragging);
+
+        viewer.dragging = false;
+        center_on_last_death(&mut viewer, &owner, &scope, &live_dimension, Some(&nether_death));
+        assert_eq!(viewer.center, [-7.5, 12.5]);
+        assert_eq!(viewer.live_dimension, live_dimension);
+        let mut moved = query;
+        moved.render.center = [-7.5, 12.5];
+        assert!(desired_query(&viewer, 1.0) == moved, "pan changed more than the center");
+        assert!(!accepted_matches(&viewer, true, &moved));
+
+        let distant = death("minecraft:the_nether", i32::MAX, i32::MIN);
+        center_on_last_death(&mut viewer, &owner, &scope, &live_dimension, Some(&distant));
+        assert_eq!(viewer.center, [CENTER_LIMIT, -CENTER_LIMIT]);
+    }
+
+    #[test]
+    fn current_dimension_death_has_a_localized_center_hint_at_minimum_size() {
+        use crate::gui_canvas::{Canvas, Measure, Op};
+
+        struct Font;
+        impl Measure for Font {
+            fn width(&self, text: &str) -> f32 {
+                text.chars().count() as f32 * 6.0
+            }
+        }
+
+        let size = [320.0, 240.0];
+        let viewer = sample_viewer();
+        let mut snapshot = Snapshot {
+            pin_view: pin_view(&viewer, map_rect(size)),
+            scope: viewer.scope,
+            dimension: viewer.dimension,
+            live_dimension: viewer.live_dimension,
+            layer_id: viewer.layer_id,
+            center: viewer.center,
+            bpp: viewer.bpp,
+            aspect: 1.0,
+            player: viewer.player,
+            yaw: 0.0,
+            warning: Some("Status".into()),
+            shown: true,
+            worker_failed: false,
+            upload_failed: false,
+            last_death: Some([9.5, 3.5]),
+            label_death: false,
+            claim_prefs: viewer.prefs,
+        };
+
+        let hint_position = |snapshot: &Snapshot, language, expected: &str| {
+            let mut canvas = Canvas::new(size);
+            let mut ui = Ui { canvas: &mut canvas, measure: &Font, prefs: style::Preferences::default() };
+            paint(&mut ui, size, snapshot, (&[], true), &[], language, [0.0; 2]);
+            canvas.finish().into_iter().find_map(|op| match op {
+                Op::Text { text, at, .. } if text == expected => Some(at),
+                _ => None,
+            })
+        };
+        for (language, text) in [
+            (Language::English, "L · Center on last death"),
+            (Language::Russian, "L · К месту гибели"),
+        ] {
+            let at = hint_position(&snapshot, language, text).expect("center hint");
+            assert!(at[1] > map_rect(size)[1] + map_rect(size)[3]);
+            assert!(at[1] < size[1] - 28.0);
+        }
+        snapshot.last_death = None;
+        assert!(hint_position(&snapshot, Language::English, "L · Center on last death").is_none());
     }
 
     #[test]
