@@ -289,6 +289,10 @@ fn map_rect(size: [f32; 2]) -> [f32; 4] {
     [x, y, w, h]
 }
 
+fn clip_map(ui: &mut Ui<'_>, [x, y, width, height]: [f32; 4]) {
+    ui.canvas.push_clip([x, y, x + width, y + height]);
+}
+
 fn close_rect(size: [f32; 2]) -> [f32; 4] {
     [size[0] - 92.0, 12.0, 76.0, 22.0]
 }
@@ -795,7 +799,7 @@ fn paint_last_death(ui: &mut Ui<'_>, rect: [f32; 4], view: &Snapshot, language: 
         return;
     };
     let [x, y] = at;
-    ui.canvas.push_clip(rect);
+    clip_map(ui, rect);
     ui.fill([x - 6.0, y - 6.0, 12.0, 12.0], 0xef351b27);
     ui.icon(style::Icon::Close, [x - 5.0, y - 5.0, 10.0, 10.0], 0xff879b);
     if view.label_death {
@@ -887,7 +891,7 @@ fn pins(ui: &mut Ui<'_>, rect: [f32; 4], visible: &[MapPin], mouse: [f32; 2]) {
     if visible.is_empty() {
         return;
     }
-    ui.canvas.push_clip(rect);
+    clip_map(ui, rect);
     let mut hover = None;
     for pin in visible {
         let [x, y] = pin.at;
@@ -971,7 +975,7 @@ fn paint(
         if snapshot.dimension == snapshot.live_dimension
             && let Some(at) = project(rect, snapshot.center, snapshot.bpp, snapshot.aspect, snapshot.player)
         {
-            ui.canvas.push_clip(rect);
+            clip_map(ui, rect);
             let yaw = snapshot.yaw.to_radians();
             let dir = [-yaw.sin(), yaw.cos()];
             let right = [dir[1], -dir[0]];
@@ -1013,7 +1017,7 @@ fn paint(
         );
     }
     // Compass labels inside the map corners.
-    ui.canvas.push_clip(rect);
+    clip_map(ui, rect);
     let [x, y, mw, mh] = rect;
     for (text, at) in [
         ("N", [x + mw * 0.5 - 3.0, y + 3.0]),
@@ -1308,6 +1312,40 @@ mod tests {
         for mouse in [[7.0, 50.0], [15.0, 50.0], [50.0, 50.0], [f32::NAN, 50.0]] {
             assert!(unique_pin(&pins, rect, mouse).is_none());
         }
+    }
+
+    #[test]
+    fn edge_waypoint_is_drawn_and_hit_in_the_same_map_rectangle() {
+        use crate::gui_canvas::{Canvas, Measure, Op};
+
+        struct Font;
+        impl Measure for Font {
+            fn width(&self, text: &str) -> f32 { text.chars().count() as f32 * 6.0 }
+        }
+
+        let size = [320.0, 240.0];
+        let rect = map_rect(size);
+        let at = [rect[0] + rect[2] - 3.0, rect[1] + rect[3] - 3.0];
+        let pins_at_edge = [MapPin {
+            at,
+            waypoint: Waypoint {
+                id: 7, name: "Edge".into(), dimension: "minecraft:overworld".into(),
+                position: [0.0, 64.0, 0.0], color: 0xffcc55, kind: crate::waypoints::MarkerKind::Pin,
+            },
+        }];
+        assert_eq!(unique_pin(&pins_at_edge, rect, at).map(|p| p.id), Some(7));
+        assert!(unique_pin(&pins_at_edge, rect, [at[0] + 4.0, at[1]]).is_none());
+        let mut canvas = Canvas::new(size);
+        let mut ui = Ui { canvas: &mut canvas, measure: &Font, prefs: style::Preferences::default() };
+        pins(&mut ui, rect, &pins_at_edge, at);
+        let ops = canvas.finish();
+        let scissor = ops.iter().find_map(|op| match op {
+            Op::Scope { scissor, children, .. } if children.iter().any(|child|
+                matches!(child, Op::Text { text, .. } if text == "Edge")
+            ) => *scissor,
+            _ => None,
+        });
+        assert_eq!(scissor, Some(rect));
     }
 
     #[test]
