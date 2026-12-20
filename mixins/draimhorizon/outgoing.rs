@@ -195,6 +195,7 @@ struct Plan {
     common: [f32; 4],
     pager: Option<f32>,
     footer: f32,
+    footer_height: f32,
 }
 const FIELDS: [TranslationField; 4] = [
     TranslationField::Input,
@@ -217,29 +218,48 @@ impl TranslationScreen {
         let width = (size[0] - 16.0).clamp(1.0, 520.0);
         let x = (size[0] - width) * 0.5;
         let compact = size[1] < 300.0;
-        let wide = width >= 400.0;
+        let side_by_side = width >= if compact { 300.0 } else { 400.0 };
+        let tight = compact && size[1] < if side_by_side { 180.0 } else { 212.0 };
         let columns = if width >= 360.0 { 3 } else { 2 };
         let inner = width - 24.0;
-        let header = if compact { 24.0 } else { 44.0 };
-        // Field cards: your messages (written in -> sent in), then chat (from -> shown in).
-        let card_h = if compact { 26.0 } else { 32.0 };
+        let (header, card_h) = if tight {
+            (18.0, 24.0)
+        } else if compact {
+            (24.0, 26.0)
+        } else {
+            (44.0, 32.0)
+        };
         let heading = if compact { 0.0 } else { 14.0 };
-        let groups_h = if wide || compact && width >= 300.0 {
+        let group_gap = if tight { 1.0 } else { 6.0 };
+        let groups_h = if side_by_side {
             heading + card_h
         } else {
-            2.0 * (heading + card_h) + 6.0
+            2.0 * (heading + card_h) + group_gap
         };
         let grid_heading = if compact { 0.0 } else { 16.0 };
-        let fixed = header + groups_h + 10.0 + grid_heading + 26.0 + 30.0 + 10.0;
+        let (before_grid, after_grid) = if tight { (2.0, 0.0) } else { (10.0, 4.0) };
+        let (control_stride, footer_height, bottom_padding) = if tight {
+            (21.0, 20.0, 3.0)
+        } else {
+            (26.0, 22.0, 14.0)
+        };
+        let fixed = header
+            + groups_h
+            + before_grid
+            + grid_heading
+            + after_grid
+            + control_stride
+            + footer_height
+            + bottom_padding;
         let needed = self.choices().div_ceil(columns);
         let room =
             |extra: f32| ((size[1] - 16.0 - fixed - extra).max(22.0) / 22.0).floor() as usize;
         let (rows, paged) = if room(0.0) >= needed {
             (needed, false)
         } else {
-            (room(26.0).max(1), true)
+            (room(control_stride).max(1), true)
         };
-        let height = fixed + rows as f32 * 22.0 + if paged { 26.0 } else { 0.0 };
+        let height = fixed + rows as f32 * 22.0 + if paged { control_stride } else { 0.0 };
         let y = ((size[1] - height) * 0.5).max(4.0);
         let left = x + 12.0;
         let mut top = y + header;
@@ -247,7 +267,7 @@ impl TranslationScreen {
         let mut groups = [[0.0; 2]; 3];
         let mut arrows = [[0.0; 4]; 2];
         let gap = 18.0;
-        if wide || compact && width >= 300.0 {
+        if side_by_side {
             // Two groups side by side, each "from -> to".
             let group_w = (inner - 12.0) * 0.5;
             let card_w = (group_w - gap) * 0.5;
@@ -288,22 +308,22 @@ impl TranslationScreen {
                     10.0,
                     10.0,
                 ];
-                top += heading + card_h + 6.0;
+                top += heading + card_h + group_gap;
             }
-            top -= 6.0;
+            top -= group_gap;
         }
-        top += 10.0;
+        top += before_grid;
         groups[2] = [left, top];
         top += grid_heading;
         let grid = [left, top];
-        top += rows as f32 * 22.0 + 4.0;
+        top += rows as f32 * 22.0 + after_grid;
         let pager = paged.then(|| {
             let at = top;
-            top += 26.0;
+            top += control_stride;
             at
         });
         let common = [left, top, inner, 20.0];
-        top += 26.0;
+        top += control_stride;
         Plan {
             panel: [x, y, width, height],
             compact,
@@ -317,6 +337,7 @@ impl TranslationScreen {
             common,
             pager,
             footer: top,
+            footer_height,
         }
     }
     fn capacity(&self, size: [f32; 2]) -> usize {
@@ -501,13 +522,13 @@ impl TranslationScreen {
         );
         let half = (inner - 6.0) * 0.5;
         add(
-            [left, plan.footer, half, 22.0],
+            [left, plan.footer, half, plan.footer_height],
             ui.text("Отмена", "Cancel").into(),
             false,
             TranslationControl::Cancel,
         );
         add(
-            [left + half + 6.0, plan.footer, half, 22.0],
+            [left + half + 6.0, plan.footer, half, plan.footer_height],
             ui.text("Сохранить", "Save").into(),
             false,
             TranslationControl::Save,
