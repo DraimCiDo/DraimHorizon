@@ -1,7 +1,66 @@
 // Conservative walking paths over actual loaded blocks. No mining, placing or flight.
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+#[cfg(not(test))]
+pub(crate) use std::time::Instant as PlanningInstant;
+
+#[cfg(test)]
+pub(crate) use planning_time::{PlanningInstant, TestClock};
+
+#[cfg(test)]
+mod planning_time {
+    use std::{
+        cell::Cell,
+        marker::PhantomData,
+        time::{Duration, Instant},
+    };
+
+    thread_local! {
+        static CLOCK: Cell<Option<(Duration, Duration)>> = const { Cell::new(None) };
+    }
+
+    pub(crate) struct TestClock(Option<(Duration, Duration)>, PhantomData<*const ()>);
+    impl TestClock {
+        pub(crate) fn stepped(step: Duration) -> Self {
+            Self(CLOCK.replace(Some((Duration::ZERO, step))), PhantomData)
+        }
+
+        fn tick() -> Option<Duration> {
+            CLOCK.with(|clock| {
+                let (now, step) = clock.get()?;
+                clock.set(Some((now + step, step)));
+                Some(now)
+            })
+        }
+    }
+    impl Drop for TestClock {
+        fn drop(&mut self) {
+            CLOCK.set(self.0);
+        }
+    }
+
+    pub(crate) enum PlanningInstant {
+        Wall(Instant),
+        Logical(Duration),
+    }
+    impl PlanningInstant {
+        pub(crate) fn now() -> Self {
+            match TestClock::tick() {
+                Some(tick) => Self::Logical(tick),
+                None => Self::Wall(Instant::now()),
+            }
+        }
+
+        pub(crate) fn elapsed(&self) -> Duration {
+            match self {
+                Self::Wall(start) => start.elapsed(),
+                Self::Logical(start) => TestClock::tick().unwrap() - *start,
+            }
+        }
+    }
+}
 
 pub type Pos = [i32; 3];
 
@@ -691,7 +750,7 @@ pub fn search_dig(
     if !standable(start, &mut cell) {
         return None;
     }
-    let began = Instant::now();
+    let began = PlanningInstant::now();
     let mut open = BinaryHeap::from([Reverse((estimate(start), 0, start))]);
     let mut costs = HashMap::from([(start, 0)]);
     let mut parents: HashMap<Pos, (Pos, DigStep)> = HashMap::new();
@@ -1068,7 +1127,7 @@ fn explore_with(
     } else {
         FAR_DROP_COST
     };
-    let began = Instant::now();
+    let began = PlanningInstant::now();
     // Ties go to the deeper cell (the larger cost so far): straight at the goal, fewer cells.
     let mut open = BinaryHeap::from([Reverse((estimate(start), 0, start))]);
     let mut costs = PosMap::default();
@@ -2246,6 +2305,7 @@ mod tests {
     }
     #[test]
     fn checklist_a_far_goal_round_a_long_wall_is_found_in_one_search() {
+        let _clock = TestClock::stepped(Duration::from_micros(1));
         set_reach(WIDE);
         // A wall three high from z -60 to 60 between the walker and a goal 120 blocks away.
         let cell = |p: Pos| {
@@ -2255,11 +2315,35 @@ mod tests {
                 flat(p)
             }
         };
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         let path = search([0, 0, 0], [120, 0, 0], cell, || false).unwrap();
         set_reach(NEAR);
         assert!(path.complete, "{:?}", path.nodes.last());
         assert!(start.elapsed() < Duration::from_secs(20));
+    }
+    #[test]
+    fn walking_and_digging_planners_stop_when_their_deadlines_expire() {
+        let start = [0, 0, 0];
+        let goal = [1, 0, 0];
+        let walk = || search(start, goal, flat, || false);
+        let dig = || search_dig(start, goal, false, false, flat, |_| true, || false);
+
+        {
+            let _clock = TestClock::stepped(Duration::from_millis(80));
+            assert!(walk().is_some_and(|path| path.complete));
+        }
+        {
+            let _clock = TestClock::stepped(Duration::from_millis(81));
+            assert!(walk().is_none());
+        }
+        {
+            let _clock = TestClock::stepped(Duration::from_millis(150));
+            assert!(dig().is_some_and(|path| path.complete));
+        }
+        {
+            let _clock = TestClock::stepped(Duration::from_millis(151));
+            assert!(dig().is_none());
+        }
     }
     #[test]
     fn checklist_iron_doors_are_not_opened() {
@@ -2525,6 +2609,7 @@ mod tests {
     }
     #[test]
     fn a_second_floor_reaches_the_ground_by_a_far_slope_with_the_wide_search() {
+        let _clock = TestClock::stepped(Duration::from_micros(1));
         // A floor ten blocks up over the whole area; its only way down is a ramp at x = 40..50.
         let world = |p: Pos| {
             let ramp = (40..=50).contains(&p[0]) && p[2] == 0 && p[1] < 10 - (p[0] - 40);
@@ -2870,6 +2955,7 @@ mod dig_search_tests {
 
     #[test]
     fn digs_a_straight_tunnel_through_rock_to_the_goal() {
+        let _clock = TestClock::stepped(Duration::from_micros(1));
         // Deep rock: climbing out would cost more than tunnelling straight through.
         let deep = |p: Pos| {
             if p[1] < 0 || (p[0] >= 1 && p[1] <= 30) {
@@ -2915,6 +3001,7 @@ mod dig_search_tests {
 
     #[test]
     fn stairs_climb_one_block_per_step_and_stop_next_to_a_buried_ore() {
+        let _clock = TestClock::stepped(Duration::from_micros(1));
         // Solid ground at y < 0; everything above y = 0 is rock except the start column.
         let cell = |p: Pos| {
             if p[1] < 0 || p[0] != 0 && p[1] <= 6 {
