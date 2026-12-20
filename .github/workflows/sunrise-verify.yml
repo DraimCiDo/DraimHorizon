@@ -40,6 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v7
         with:
@@ -56,3 +57,10 @@ jobs:
         run: |
           python3 tools/package_flat.py sunrise
           python3 tools/sunrise.py smod-check --fetch
+      - uses: actions/upload-artifact@v8
+        with:
+          name: sunrise-full-${{ github.event.pull_request.head.sha }}
+          path: |
+            target/draimhorizons-*.smod
+            target/draimhorizons-*.smod.sha256
+          if-no-files-found: error

@@ -20,6 +20,9 @@ params = { batch = "draw" }
 target = "horizon_client::game::native_hooks::base::Game<'_>::native_tooltip_component_draw"
 params = { batch = "draw" }
 
+[injection.visibility-models]
+target = "horizon_client::game::entity_draw::Game<'_>::joined_geometry"
+
 [injection.reconnect-after-disconnect]
 drop = true
 reason = "the pinned Nightly routes reconnects through the engine connection hooks; the native setting and retry tracker handle the lifecycle, and the tracker is outside the SDK replacement catalog"

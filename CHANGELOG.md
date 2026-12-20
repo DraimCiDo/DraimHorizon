@@ -1,5 +1,13 @@
 # История версий
 
+## 1.12.0
+
+- Integrate the updated Horizon SMP auction layout, verified native listing reviews, sale receipts with validated fee and net amounts, and cosmetic staff badges tied to server chat provenance.
+- Include the Sunrise Full map, claims, schematic and Map Art changes below in the shared Launcher and SMP candidate.
+- Keep translation page navigation and Save/Cancel usable after a resize. Stop hidden inventory search from intercepting input on Horizon and Sunrise.
+- Add the Sunrise Full acceptance ledger for separate fresh and upgraded profiles, and make the mining and navigation route tests deterministic under CPU contention.
+- Target the official Horizon Nightly at `c666da0` and use Horizon's native reconnect tracker and refusal policy.
+
 ## 1.11.0
 
 - On the Sunrise explored map, press L to center the view on your last death in the dimension you are viewing. This does not change the dimension, height layer or zoom.
