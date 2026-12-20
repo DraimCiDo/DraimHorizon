@@ -347,7 +347,9 @@ impl TranslationScreen {
                 }
             },
             TranslationControl::CommonOnly => self.draft.common_only = !self.draft.common_only,
-            TranslationControl::Previous => self.page = self.page.saturating_sub(1),
+            TranslationControl::Previous => {
+                self.page = self.page.min(self.pages(size) - 1).saturating_sub(1);
+            }
             TranslationControl::Next => self.page = (self.page + 1).min(self.pages(size) - 1),
             _ => {}
         }
