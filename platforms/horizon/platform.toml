@@ -94,6 +94,10 @@ pattern = 'use crate::mesher::Vertex;'
 replace = 'use horizon_client::mesher::Vertex;'
 files = ["ghost_render.rs"]
 [[rewrite]]
+pattern = '(?m)^([ \t]*)view_formats: &\[\],'
+replace = '\1view_formats: &[],\n\1texture_binding_view_dimension: None,'
+files = ["ghost_render.rs"]
+[[rewrite]]
 pattern = 'pub fn draw\(world: &mut super::WorldDrawn<[^>]*>\) \{'
 replace = '''pub fn register() {
     mod_draimhorizon::ghosts::register(draw_erased, wanted);
@@ -380,6 +384,16 @@ replace = '''StructureRegistry::new(
             &BTreeMap::new(),
         )'''
 files = ["seed_worker.rs"]
+
+[[rewrite]]
+pattern = 'StructureRegistry::potential_chunk\('
+replace = 'self.sets.potential_chunk('
+files = ["seed_worker.rs"]
+
+[[rewrite]]
+pattern = '\bgame\.block_reach\b'
+replace = 'game.block_interaction_range()'
+files = ["clickthrough_view.rs"]
 
 # Sunrise has modded fluids; the Baritone port treats them as none
 [[rewrite]]
