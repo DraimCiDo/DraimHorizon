@@ -137,6 +137,7 @@ pub fn leave() {
     claim_replies::leave();
     runtime::with_state(|state| state.clear());
     crate::public_claims_memory::reset();
+    crate::public_claim_observations::reset();
 }
 
 #[cfg(test)]

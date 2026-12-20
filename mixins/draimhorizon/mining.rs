@@ -586,7 +586,7 @@ pub fn plan_buried(
     block: impl FnMut(nav::Pos) -> Block,
     canceled: impl Fn() -> bool,
 ) -> Option<(nav::Pos, nav::DigPath)> {
-    let began = Instant::now();
+    let began = nav::PlanningInstant::now();
     let block = std::cell::RefCell::new(block);
     let read = |at: nav::Pos| (*block.borrow_mut())(at);
     let distance = |at: nav::Pos| {
@@ -1207,7 +1207,28 @@ mod tests {
         }
     }
     #[test]
+    fn buried_ore_scan_stops_at_its_deadline() {
+        let _clock = nav::TestClock::stepped(Duration::from_millis(300));
+        let mut reads = 0;
+        assert!(
+            plan_buried(
+                [0, 0, 0],
+                &[],
+                &[],
+                true,
+                |at| {
+                    reads += 1;
+                    canyon(at)
+                },
+                || false,
+            )
+            .is_none()
+        );
+        assert_eq!(reads, (2 * BURIED_RADIUS + 1) as usize);
+    }
+    #[test]
     fn a_way_up_is_dug_through_rock_to_sand_overhead() {
+        let _clock = nav::TestClock::stepped(Duration::from_micros(1));
         // Nothing is open: no walk and nothing in reach, so the planner has to dig a stair up.
         assert!(plan([0, 0, 0], &[], canyon, || false).is_none());
         let (target, route) = plan_buried([0, 0, 0], &[], &[], true, canyon, || false)
@@ -1268,6 +1289,7 @@ mod tests {
     }
     #[test]
     fn plans_a_dig_route_to_buried_ore_and_skips_excluded_or_unbreakable_rock() {
+        let _clock = nav::TestClock::stepped(Duration::from_micros(1));
         let ore = [5, 0, 0];
         let world = |p: nav::Pos| Block {
             cell: if p[1] < 0 || (p[0] >= 1 && p[1] <= 20) {

@@ -1,5 +1,100 @@
 # История версий
 
+## 1.12.0
+
+- Integrate the updated Horizon SMP auction layout, verified native listing reviews, sale receipts with validated fee and net amounts, and cosmetic staff badges tied to server chat provenance.
+- Include the Sunrise Full map, claims, schematic and Map Art changes below in the shared Launcher and SMP candidate.
+- Keep translation page navigation and Save/Cancel usable after a resize. Stop hidden inventory search from intercepting input on Horizon and Sunrise.
+- Add the Sunrise Full acceptance ledger for separate fresh and upgraded profiles, and make the mining and navigation route tests deterministic under CPU contention.
+- Target the official Horizon Nightly at `c666da0` and use Horizon's native reconnect tracker and refusal policy.
+
+## 1.11.0
+
+- On the Sunrise explored map, press L to center the view on your last death in the dimension you are viewing. This does not change the dimension, height layer or zoom.
+
+## 1.10.0
+
+- Sunrise Full can save, preview and verify local schematic placements in single-player worlds. Placements stay separate by account, save folder and dimension, and existing multiplayer placements are unchanged.
+
+## 1.9.13
+
+- Keep waypoints, the last-death marker, the player arrow and compass labels visible at the right and bottom edges of the Sunrise explored map. Waypoint drawing and right-click selection now use the same bounds.
+
+## 1.9.12
+
+- Fix Sunrise Full verification of exported 128 × 128 Map Art placements, including their floor and guide row. The scanner reads only resident chunks, at most one new chunk per tick; ordinary schematic limits stay unchanged.
+
+## 1.9.11
+
+- On Sunrise Full, J → Trading shows distinct sale receipts observed on the official Horizon SMP during the current session. It does not import history, send commands, or buy or sell anything.
+
+## 1.9.10
+
+- On Sunrise Full, preview compatible 128 × 128 Map Art drafts after manually copying the exported .litematic into the mod's managed schematics folder and choosing it under J → Schematics → Files. The separate 32,768-block verification cap is unchanged.
+
+## 1.9.9
+
+- On Sunrise Full, keep the read-only auction catalogue when players use SMP's numbered spectral page arrows. The adjacent page and its exact return arrow must both match.
+- On Sunrise Full, show localized cosmetic Mod and Admin labels on supported Horizon SMP live chat, whisper, join, leave and death messages. Roles are not used as identity or permissions.
+
+## 1.9.8
+
+- On Sunrise Full, keep the read-only auction catalogue on pages opened by verified manual Next or Previous clicks. Each page is read separately, and the mod never navigates, reviews or trades from a followed page.
+
+## 1.9.7
+
+- On Sunrise, keep checking visible schematic positions beyond the nearest already-built blocks so nearby gaps can appear in the ghost preview. The existing per-frame limits are unchanged.
+
+## 1.9.6
+
+- On Sunrise Full, use J → Schematics → Files to save and select a placement at your feet from an existing local .litematic. The file is validated before saving; existing files and placements are kept, and no blocks are placed.
+
+## 1.9.5
+
+- Run the pull-request Sunrise SDK check for the Full package only. The Test Preview profile and its release workflow are unchanged.
+
+## 1.9.4
+
+- Add a dedicated pull-request check for Sunrise Full and Test Preview packages using the pinned official SDK. The check does not publish artifacts or releases.
+
+## 1.9.3
+
+- On Sunrise, add a localized Schematics tab with saved-placement selection, preview status, verification, capture tools and Map Art folders. The HUD shows the current selection's preview status.
+
+## 1.9.2
+
+- On Sunrise, add an opt-in Map Art import from a local PNG or JPEG into a new 128 × 128 carpet `.litematic` draft. No blocks are placed and existing drafts are not overwritten.
+
+## 1.9.1
+
+- On Sunrise, add a read-only catalogue of verified buy-now auction lots on the open page, with quantities, total prices, sellers and expiry text. Hover a row to locate its native slot.
+- On Sunrise, add one-time local verification of a selected saved schematic against resident chunk snapshots. Distinguish matched, missing, mismatched, unloaded and unreadable blocks.
+
+## 1.9.0
+
+- On Sunrise, add a guarded Review listing button for verified buy-now auction lots. It opens only the server's review screen, never a purchase.
+- On Sunrise, add local schematic selection and block-state-only `.litematic` export with `/horizonselection`.
+- On Sunrise, show verified, session-local `/claim info` observations on the explored map and opt-in 3D borders, without overriding known claims.
+
+## 1.8.0
+
+- On Sunrise, render translucent models from a selected saved schematic in nearby visible loaded sections, only where the destination block is air.
+- Add a read-only Sunrise tooltip preview for supported SMP market and auction inventories opened by manually typing `/market`, `/shop`, or `/ah`. The current Test Preview build still leaves commerce off.
+
+## 1.7.0
+
+- Show the player’s most recent death on the Sunrise explored map in its recorded dimension.
+
+## 1.6.0
+
+- Restore the Map and claims tab in Sunrise's J menu for available map preferences and optional 3D claim borders.
+- On Sunrise, add confirmed replies to manually typed SMP `/claim info` to the current session's minimap observations. These observations do not change claims or persist across sessions.
+- On Sunrise, show an orientation marker at the selected visible schematic placement's origin in nearby loaded terrain. The marker does not render or place schematic blocks.
+
+## 1.5.0
+
+- On Sunrise, right-click a visible waypoint on the explored map to open the existing editor. Overlapping markers must be separated by zooming before they can be selected.
+
 ## 1.4.2
 
 - Show Horizon SMP nearby chat (`[Nearby] name: text`) as player messages with incoming translation, and translate only the text of a typed `/pc` message.

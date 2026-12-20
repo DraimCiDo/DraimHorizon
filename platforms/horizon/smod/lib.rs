@@ -26,6 +26,13 @@ impl Hooks for Mod {
     ) {
         mod_entry::commands(event.commands);
     }
+    fn client_chat_received(
+        &self,
+        _: &mut dyn ClientHost,
+        _: &mut mod_api::ClientChatReceivedEvent<'_>,
+    ) -> mod_api::Flow {
+        mod_api::Flow::Continue
+    }
     // Horizon builds the screen-render view (and calls `native_screen_render_post`, where the
     // `menu-render` injection draws the mod screens) only while a mod listens to the hook.
     fn screen_render_post(&self, _: &dyn ClientHost, _: &mut ScreenRenderPostEvent<'_>) {}

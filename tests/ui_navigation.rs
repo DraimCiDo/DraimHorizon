@@ -782,7 +782,15 @@ fn small_trading_workspace_uses_full_width_detail_and_visible_sort_choices() {
 #[test]
 fn translation_editor_keeps_every_language_choice_and_separates_navigation_from_save() {
     for language in [Language::Russian, Language::English] {
-        for size in [[240.0, 216.0], [400.0, 240.0], [800.0, 500.0]] {
+        for size in [
+            [256.0, 192.0],
+            [280.0, 160.0],
+            [300.0, 180.0],
+            [320.0, 240.0],
+            [240.0, 216.0],
+            [400.0, 240.0],
+            [800.0, 500.0],
+        ] {
             for field in [
                 TranslationField::Input,
                 TranslationField::Output,
@@ -795,8 +803,18 @@ fn translation_editor_keeps_every_language_choice_and_separates_navigation_from_
                 let mut choices = BTreeSet::new();
                 for _ in 0..32 {
                     let widgets = screen.layout(size, language);
+                    for action in [TranslationControl::Cancel, TranslationControl::Save] {
+                        assert!(widgets.iter().any(|widget| widget.control == action));
+                    }
+                    let mut next = None;
                     for (i, widget) in widgets.iter().enumerate() {
                         bounded(widget.rect, size);
+                        let [x, y, w, h] = widget.rect;
+                        let hit = screen.hit(size, language, [x + w / 2.0, y + h / 2.0]);
+                        assert_eq!(hit, Some(widget.control));
+                        if widget.control == TranslationControl::Next {
+                            next = hit;
+                        }
                         for other in &widgets[i + 1..] {
                             assert!(separate(widget.rect, other.rect));
                         }
@@ -804,8 +822,11 @@ fn translation_editor_keeps_every_language_choice_and_separates_navigation_from_
                             choices.insert(target.map(|l| l.tag()));
                         }
                     }
+                    let Some(next) = next else {
+                        break;
+                    };
                     let page = screen.page;
-                    screen.apply(TranslationControl::Next, size);
+                    screen.apply(next, size);
                     if screen.page == page {
                         break;
                     }

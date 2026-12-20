@@ -61,6 +61,60 @@ fn full_screen_controls_cover_each_language_and_migrate_old_targets() {
 }
 
 #[test]
+fn resized_translation_picker_navigates_from_the_visible_page() {
+    use TranslationControl::{Choose, Next, Previous};
+    use claim_borders::outgoing::{TranslationControl, TranslationScreen, TranslationTargets};
+
+    let small = [320.0, 180.0];
+    let large = [420.0, 240.0];
+    for ui in [Language::English, Language::Russian] {
+        let mut menu = TranslationScreen::new(TranslationTargets::load(None, None, ui));
+        let click = |menu: &mut TranslationScreen, size, control| {
+            let rect = menu
+                .layout(size, ui)
+                .into_iter()
+                .find(|w| w.control == control)
+                .unwrap()
+                .rect;
+            let hit = menu.hit(size, ui, [rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0]);
+            assert_eq!(hit, Some(control));
+            menu.apply(hit.unwrap(), size);
+        };
+        let choices = |menu: &TranslationScreen| {
+            menu.layout(large, ui)
+                .into_iter()
+                .filter_map(|w| match w.control {
+                    Choose(Some(lang)) => Some(lang),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for _ in 1..menu.pages(small) {
+            click(&mut menu, small, Next);
+        }
+        assert_eq!(menu.page_label(small).unwrap().1, "11 / 11");
+        assert_eq!(menu.page_label(large).unwrap().1, "3 / 3");
+        let last = choices(&menu);
+        assert_eq!(
+            last,
+            [
+                TargetLanguage::Japanese,
+                TargetLanguage::Korean,
+                TargetLanguage::Chinese
+            ]
+        );
+
+        click(&mut menu, large, Previous);
+        assert_eq!(menu.page_label(large).unwrap().1, "2 / 3");
+        assert_eq!(choices(&menu), TargetLanguage::COMMON[8..17]);
+        click(&mut menu, large, Next);
+        assert_eq!(menu.page_label(large).unwrap().1, "3 / 3");
+        assert_eq!(choices(&menu), last);
+    }
+}
+
+#[test]
 fn first_run_after_update_reproduces_the_old_direction_not_auto() {
     use claim_borders::outgoing::TranslationTargets;
     for (ui, label, input, output) in [

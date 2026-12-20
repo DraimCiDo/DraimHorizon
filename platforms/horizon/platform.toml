@@ -20,6 +20,17 @@ params = { batch = "draw" }
 target = "horizon_client::game::native_hooks::base::Game<'_>::native_tooltip_component_draw"
 params = { batch = "draw" }
 
+[injection.visibility-models]
+target = "horizon_client::game::entity_draw::Game<'_>::joined_geometry"
+
+[injection.reconnect-after-disconnect]
+drop = true
+reason = "the pinned Nightly routes reconnects through the engine connection hooks; the native setting and retry tracker handle the lifecycle, and the tracker is outside the SDK replacement catalog"
+
+[module_override.reconnect-policy]
+drop = true
+reason = "the Horizon engine connection hooks now own the retry policy"
+
 # Modules whose Horizon file lives in a lower Sunrise crate must sit in the game crate
 # (E_MIXIN_MODULE_DESTINATION). Per-module overrides: `drop` removes the row (its code moved to
 # the mod crate: overlay/crate/*.rs), `file` relocates it into game.rs.
@@ -81,6 +92,10 @@ replace = 'crate::game::claim_borders_ghosts'
 [[rewrite]]
 pattern = 'use crate::mesher::Vertex;'
 replace = 'use horizon_client::mesher::Vertex;'
+files = ["ghost_render.rs"]
+[[rewrite]]
+pattern = '(?m)^([ \t]*)view_formats: &\[\],'
+replace = '\1view_formats: &[],\n\1texture_binding_view_dimension: None,'
 files = ["ghost_render.rs"]
 [[rewrite]]
 pattern = 'pub fn draw\(world: &mut super::WorldDrawn<[^>]*>\) \{'
@@ -369,6 +384,16 @@ replace = '''StructureRegistry::new(
             &BTreeMap::new(),
         )'''
 files = ["seed_worker.rs"]
+
+[[rewrite]]
+pattern = 'StructureRegistry::potential_chunk\('
+replace = 'self.sets.potential_chunk('
+files = ["seed_worker.rs"]
+
+[[rewrite]]
+pattern = '\bgame\.block_reach\b'
+replace = 'game.block_interaction_range()'
+files = ["clickthrough_view.rs"]
 
 # Sunrise has modded fluids; the Baritone port treats them as none
 [[rewrite]]

@@ -1334,6 +1334,11 @@ def command_stage(args):
     if indexed.exists():
         shutil.rmtree(indexed)
     shutil.copytree(original, indexed, symlinks=True, ignore=shutil.ignore_patterns("target"))
+    if S == "horizon":
+        manifest = indexed / "crates/horizon-client-lib/Cargo.toml"
+        text = manifest.read_text(encoding="utf-8")
+        benchmark = '\n[[bin]]\nname = "chunk_install_bench"\npath = "../horizon-client/examples/chunk_install_bench.rs"\n'
+        manifest.write_text(text.replace(benchmark, "\n"), encoding="utf-8")
     print(f"inlined {inline_generated(indexed, generated)} generated includes", file=sys.stderr)
     print(f"pasted {inline_local_includes(indexed)} local includes", file=sys.stderr)
     print(f"stripped {strip_markers(indexed)} replaceable markers", file=sys.stderr)

@@ -194,7 +194,7 @@ impl AuctionNotice {
         }
     }
 }
-fn auction_notice(line: &str) -> Option<AuctionNotice> {
+pub(crate) fn auction_notice(line: &str) -> Option<AuctionNotice> {
     fn listing_id(s: &str) -> bool {
         !s.is_empty() && s.len() <= 20 && s.bytes().all(|c| c.is_ascii_digit())
     }
@@ -203,10 +203,30 @@ fn auction_notice(line: &str) -> Option<AuctionNotice> {
             n.parse::<u32>().is_ok_and(|n| n > 0) && !item.trim().is_empty()
         })
     }
-    fn coins(s: &str) -> bool {
+    fn coin_value(s: &str) -> Option<i64> {
         s.strip_suffix(" coins")
             .and_then(super::claim_borders_economy::money)
-            .is_some()
+    }
+    fn coins(s: &str) -> bool {
+        coin_value(s).is_some()
+    }
+    fn sale_price(s: &str) -> bool {
+        let Some(s) = s.strip_suffix('.') else {
+            return false;
+        };
+        let Some((gross, balance)) = s.split_once(" (") else {
+            return coins(s);
+        };
+        let Some((fee, net)) = balance
+            .strip_suffix(" net)")
+            .and_then(|split| split.split_once(" fee, "))
+        else {
+            return false;
+        };
+        match (coin_value(gross), coin_value(fee), coin_value(net)) {
+            (Some(gross), Some(fee), Some(net)) => fee.checked_add(net) == Some(gross),
+            _ => false,
+        }
     }
     if line.len() > 2048 {
         return None;
@@ -237,16 +257,12 @@ fn auction_notice(line: &str) -> Option<AuctionNotice> {
         let (id, rest) = rest.split_once(" (")?;
         let (item, rest) = rest.rsplit_once(") sold to ")?;
         let (buyer, price) = rest.split_once(" for ")?;
-        return (listing_id(id)
-            && goods(item)
-            && player_name(buyer)
-            && price.strip_suffix('.').is_some_and(coins))
-        .then_some(AuctionNotice::Sold);
+        return (listing_id(id) && goods(item) && player_name(buyer) && sale_price(price))
+            .then_some(AuctionNotice::Sold);
     }
     let (buyer, rest) = line.split_once(" bought your ")?;
     let (item, price) = rest.rsplit_once(" for ")?;
-    (player_name(buyer) && goods(item) && price.strip_suffix('.').is_some_and(coins))
-        .then_some(AuctionNotice::Sold)
+    (player_name(buyer) && goods(item) && sale_price(price)).then_some(AuctionNotice::Sold)
 }
 fn party_channel(line: &str) -> Channel {
     if line.starts_with("[Party] ") || line.starts_with("[Пати] ") {
@@ -267,12 +283,64 @@ use claim_borders_relay_client::translation::{
     Language, TargetLanguage, detect_source_language, source_language,
 };
 
+/// A cosmetic label for an explicit staff prefix in an SMP sender field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Staff {
+    Mod,
+    Admin,
+}
+impl Staff {
+    fn split(value: &str) -> Option<(Self, &str)> {
+        [("[Mod] ", Self::Mod), ("[Admin] ", Self::Admin)]
+            .into_iter()
+            .find_map(|(tag, staff)| value.strip_prefix(tag).map(|name| (staff, name)))
+    }
+
+    fn label(self, language: Language) -> &'static str {
+        match self {
+            Self::Mod => language.text("[Мод]", "[Mod]"),
+            Self::Admin => language.text("[Админ]", "[Admin]"),
+        }
+    }
+
+    pub fn color(self) -> u32 {
+        match self {
+            Self::Mod => 0x6fb8ff,
+            Self::Admin => 0xff7a6b,
+        }
+    }
+}
+
+type Event = (Kind, String, String, Option<bool>);
+
+/// Constructed only from the public hook's server-originating decoration, never re-read from history.
+pub struct StaffLine {
+    staff: Staff,
+    event: Event,
+}
+impl StaffLine {
+    pub fn kind(&self) -> Kind {
+        self.event.0
+    }
+
+    pub fn name(&self) -> &str {
+        &self.event.1
+    }
+}
+
+#[derive(Default)]
+struct Decorations {
+    auction: Option<AuctionNotice>,
+    staff: Option<Staff>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub id: u64,
     /// Restored entries are visible only while reading history.
     pub archived: bool,
     pub auction: Option<AuctionNotice>,
+    pub staff: Option<Staff>,
     pub kind: Kind,
     pub channel: Channel,
     pub name: String,
@@ -289,6 +357,24 @@ pub struct Entry {
     raw: String,
 }
 impl Entry {
+    pub fn sender_label(&self, language: Language) -> std::borrow::Cow<'_, str> {
+        match self.staff {
+            Some(staff) => format!("{} {}", staff.label(language), self.name).into(),
+            None => self.name.as_str().into(),
+        }
+    }
+
+    pub fn split_badge<'a>(&self, value: &'a str) -> Option<(&'a str, &'static str, &'a str)> {
+        let staff = self.staff?;
+        [Language::English, Language::Russian]
+            .into_iter()
+            .find_map(|language| {
+                let badge = staff.label(language);
+                let at = value.find(&format!("{badge} {}", self.name))?;
+                Some((&value[..at], badge, &value[at + badge.len()..]))
+            })
+    }
+
     /// Layout and painting must use the same localized prefix, including the original badge.
     pub fn chat_prefix(&self, label: &str, language: Language) -> String {
         let badge = if self.show_original {
@@ -328,7 +414,7 @@ pub fn presence_summary(
 ) -> String {
     use super::claim_borders_chat_preferences::PresenceStyle;
     if style == PresenceStyle::Icons && entry.joined.is_some() {
-        return entry.name.clone();
+        return entry.sender_label(language).into_owned();
     }
     let body = match entry.joined {
         Some(false) => language.text("Отключился", "Left the server"),
@@ -338,7 +424,7 @@ pub fn presence_summary(
         Some(true) => language.text("Подключился", "Joined the server"),
         None => &entry.original,
     };
-    format!("{} · {body}", entry.name)
+    format!("{} · {body}", entry.sender_label(language))
 }
 /// A compact event keeps its full original in Entry for the hover card.
 pub fn event_summary(entry: &Entry, translated: bool, language: Language) -> String {
@@ -347,7 +433,7 @@ pub fn event_summary(entry: &Entry, translated: bool, language: Language) -> Str
         return format!("{} · {body}", notice.label_in(language));
     }
     if entry.kind != Kind::Death {
-        return format!("{} · {}", entry.name, body);
+        return format!("{} · {}", entry.sender_label(language), body);
     }
     let lower = body.to_lowercase();
     for prefix in [
@@ -367,7 +453,7 @@ pub fn event_summary(entry: &Entry, translated: bool, language: Language) -> Str
                 .next()
                 .unwrap_or("");
             if !who.is_empty() {
-                return format!("{} ← {}", entry.name, who);
+                return format!("{} ← {}", entry.sender_label(language), who);
             }
         }
     }
@@ -396,7 +482,7 @@ pub fn event_summary(entry: &Entry, translated: bool, language: Language) -> Str
     } else {
         language.text("Погиб", "Died")
     };
-    format!("{} · {reason}", entry.name)
+    format!("{} · {reason}", entry.sender_label(language))
 }
 pub fn single_line(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> String {
     let plain = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -677,6 +763,138 @@ fn semantic_event(value: &Value, line: &str) -> Option<(Kind, String, String, Op
     }
     None
 }
+/// Origin proof supplied by the Full Sunrise ingress, not by text or restored history.
+#[derive(Clone, Copy)]
+pub enum StaffOrigin<'a> {
+    ServerSystem,
+    Player {
+        chat_type: &'a str,
+        roster_name: &'a str,
+        typed_body: &'a str,
+        unsigned_body: Option<&'a str>,
+    },
+}
+
+/// The exact sender-first registry routes understood by this adapter. In particular,
+/// an outgoing private chat's first field is its target, not this event's sender UUID.
+fn staff_player_route(key: &str, chat_type: &str) -> bool {
+    matches!(
+        (key, chat_type),
+        ("chat.type.text", "minecraft:chat")
+            | ("chat.type.emote", "minecraft:emote_command")
+            | (
+                "commands.message.display.incoming",
+                "minecraft:msg_command_incoming"
+            )
+    )
+}
+
+pub fn smp_staff_player_candidate(component: &Value, chat_type: &str) -> bool {
+    component["translate"]
+        .as_str()
+        .is_some_and(|key| staff_player_route(key, chat_type))
+        && Staff::split(&component_plain(&component["with"][0])).is_some()
+}
+
+/// Parse only the sender/recipient of supported SMP formats. The caller must already
+/// have matched Sunrise Full on the current Horizon SMP connection (excluding local chat).
+pub fn smp_staff_line(line: &str, component: &Value, origin: StaffOrigin) -> Option<StaffLine> {
+    let line = line.trim();
+    let system = matches!(origin, StaffOrigin::ServerSystem);
+    if let Some(key) = component["translate"].as_str() {
+        let field = component_plain(&component["with"][0]);
+        let (staff, name) = Staff::split(&field)?;
+        if let StaffOrigin::Player {
+            chat_type,
+            roster_name,
+            typed_body,
+            unsigned_body,
+        } = origin
+            && (!staff_player_route(key, chat_type)
+                || name != roster_name
+                // The server can redefine registry argument order. Do not treat either
+                // available player body as the outer sender, even for a known registry ID.
+                || field.trim() == typed_body.trim()
+                || unsigned_body.is_some_and(|body| field.trim() == body.trim()))
+        {
+            return None;
+        }
+        let name = name.to_owned();
+        let body = || {
+            let args = component["with"]
+                .as_array()
+                .filter(|args| args.len() == 2)?;
+            let visible = component_plain(&args[1]);
+            (!visible.trim().is_empty()).then(|| visible.chars().take(2048).collect::<String>())
+        };
+        let event = match key {
+            "chat.type.text" | "chat.type.emote" if player_name(&name) => {
+                let body = body()?;
+                let body = if key == "chat.type.emote" {
+                    format!("* {body}")
+                } else {
+                    body
+                };
+                (Kind::Message, name, body, None)
+            }
+            "commands.message.display.incoming" | "commands.message.display.outgoing"
+                if whisper_name(&name) =>
+            {
+                let body = body()?;
+                let direction = if key == "commands.message.display.incoming" {
+                    Whisper::Incoming
+                } else {
+                    Whisper::Outgoing
+                };
+                (Kind::Whisper(direction), name, body, None)
+            }
+            "multiplayer.player.joined" | "multiplayer.player.joined.renamed"
+                if system && player_name(&name) =>
+            {
+                (Kind::Presence, name, "Подключился".into(), Some(true))
+            }
+            "multiplayer.player.left" if system && player_name(&name) => {
+                (Kind::Presence, name, "Отключился".into(), Some(false))
+            }
+            key if system && key.starts_with("death.") && player_name(&name) => {
+                let body = line.strip_prefix(&field)?.strip_prefix(' ')?;
+                (Kind::Death, name, body.trim().into(), None)
+            }
+            _ => return None,
+        };
+        return Some(StaffLine { staff, event });
+    }
+
+    // Vanilla exposes the decorated outer sender for a player chat translation, but a
+    // literal player body cannot attest any sender/tag. Only the server-system form may
+    // use the legacy literal envelope, and never an arbitrary substring in its body.
+    if !system || component_plain(component).trim() != line {
+        return None;
+    }
+    let line = &line[..line.char_indices().nth(2048).map_or(line.len(), |(i, _)| i)];
+    for prefix in ["<", "(", "* ", "You whisper to ", ""] {
+        let Some((staff, tail)) = line.strip_prefix(prefix).and_then(Staff::split) else {
+            continue;
+        };
+        let normalized = format!("{prefix}{tail}");
+        let event = if matches!(prefix, "" | "You whisper to ") {
+            whisper_event(&normalized, &Value::Null, true).unwrap_or_else(|| classify(&normalized))
+        } else {
+            classify(&normalized)
+        };
+        let accepted = match (prefix, event.0) {
+            ("", Kind::Presence | Kind::Death | Kind::Whisper(Whisper::Incoming)) => true,
+            ("You whisper to ", Kind::Whisper(Whisper::Outgoing)) => true,
+            ("<" | "(" | "* ", Kind::Message) => !event.2.trim().is_empty() && event.2 != "* ",
+            _ => false,
+        };
+        if accepted {
+            return Some(StaffLine { staff, event });
+        }
+    }
+    None
+}
+
 fn comparison_key(raw: &str, ignore: u8) -> (Kind, String, String) {
     let key: String = raw.chars().skip(ignore as usize).collect();
     let (kind, name, body, _) = classify(&key);
@@ -695,10 +913,24 @@ impl Feed {
         )
     }
     pub fn push_with(&mut self, line: &str, now: u64, preferences: Preferences) -> Option<u64> {
-        self.push_decoded(line, now, preferences, None, None, Channel::All)
+        self.push_decoded(
+            line,
+            now,
+            preferences,
+            None,
+            Decorations::default(),
+            Channel::All,
+        )
     }
     pub fn push_local(&mut self, line: &str, now: u64, preferences: Preferences) -> Option<u64> {
-        self.push_decoded(line, now, preferences, None, None, party_channel(line))
+        self.push_decoded(
+            line,
+            now,
+            preferences,
+            None,
+            Decorations::default(),
+            party_channel(line),
+        )
     }
     pub fn push_component(
         &mut self,
@@ -726,7 +958,7 @@ impl Feed {
                     now,
                     preferences,
                     Some((kind, name.to_owned(), body.to_owned(), None)),
-                    None,
+                    Decorations::default(),
                     channel,
                 );
             }
@@ -747,7 +979,10 @@ impl Feed {
                     Notice::from_server_line(line)
                         .map(|notice| (Kind::Notice(notice), String::new(), line.to_owned(), None))
                 }),
-            auction,
+            Decorations {
+                auction,
+                staff: None,
+            },
             channel,
         )
     }
@@ -763,17 +998,37 @@ impl Feed {
             now,
             preferences,
             whisper_event(line, component, false),
-            None,
+            Decorations::default(),
             Channel::All,
         )
     }
+    pub fn push_smp_staff(
+        &mut self,
+        line: &str,
+        marked: StaffLine,
+        now: u64,
+        preferences: Preferences,
+    ) -> Option<u64> {
+        self.push_decoded(
+            line,
+            now,
+            preferences,
+            Some(marked.event),
+            Decorations {
+                auction: None,
+                staff: Some(marked.staff),
+            },
+            Channel::All,
+        )
+    }
+
     fn push_decoded(
         &mut self,
         line: &str,
         now: u64,
         preferences: Preferences,
-        event: Option<(Kind, String, String, Option<bool>)>,
-        auction: Option<AuctionNotice>,
+        event: Option<Event>,
+        Decorations { auction, staff }: Decorations,
         channel: Channel,
     ) -> Option<u64> {
         if line.trim().is_empty() {
@@ -781,7 +1036,12 @@ impl Feed {
         }
         self.touch();
         let bounded: String = line.chars().take(2048).collect();
-        let (kind, name, body, joined) = event.unwrap_or_else(|| classify(&bounded));
+        let (kind, name, mut body, joined) = event.unwrap_or_else(|| classify(&bounded));
+        if staff.is_some()
+            && let Some((i, _)) = body.char_indices().nth(2048)
+        {
+            body.truncate(i);
+        }
         let channel = if matches!(kind, Kind::Whisper(_)) {
             Channel::Whisper
         } else {
@@ -795,7 +1055,7 @@ impl Feed {
                 .entries
                 .iter_mut()
                 .rev()
-                .find(|e| !e.archived && e.kind == kind && e.name == name)
+                .find(|e| !e.archived && e.kind == kind && e.name == name && e.staff == staff)
             && old.joined == joined
             && now.saturating_sub(old.at) < 5000
         {
@@ -822,6 +1082,7 @@ impl Feed {
                     !e.archived
                         && e.kind == kind
                         && e.auction == auction
+                        && e.staff == staff
                         && e.channel == channel
                         && e.name == name
                         && e.comparison == comparison
@@ -843,6 +1104,7 @@ impl Feed {
             id: self.next,
             archived: false,
             auction,
+            staff,
             kind,
             channel,
             name,
@@ -964,6 +1226,7 @@ impl Feed {
                 id: next,
                 archived: true,
                 auction,
+                staff: None,
                 kind,
                 channel,
                 name: string("name", 256)?,
@@ -1111,6 +1374,239 @@ pub fn wrap(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> Vec<String
 }
 #[cfg(test)]
 mod tests {
+
+    fn player<'a>(
+        chat_type: &'a str,
+        roster_name: &'a str,
+        typed_body: &'a str,
+        unsigned_body: Option<&'a str>,
+    ) -> StaffOrigin<'a> {
+        StaffOrigin::Player {
+            chat_type,
+            roster_name,
+            typed_body,
+            unsigned_body,
+        }
+    }
+
+    #[test]
+    fn horizon_smp_staff_is_read_only_from_exact_server_sender_positions() {
+        let cases = [
+            ("<[Admin] Alex> hello", Kind::Message, "Alex", Staff::Admin),
+            ("([Mod] Alex): hello", Kind::Message, "Alex", Staff::Mod),
+            ("* [Mod] Alex waves", Kind::Message, "Alex", Staff::Mod),
+            (
+                "[Mod] Alex joined the game",
+                Kind::Presence,
+                "Alex",
+                Staff::Mod,
+            ),
+            (
+                "[Mod] Alex was slain by Steve",
+                Kind::Death,
+                "Alex",
+                Staff::Mod,
+            ),
+            (
+                "[Admin] Alex whispers to you: hi",
+                Kind::Whisper(Whisper::Incoming),
+                "Alex",
+                Staff::Admin,
+            ),
+            (
+                "You whisper to [Mod] ~Alex: hi",
+                Kind::Whisper(Whisper::Outgoing),
+                "~Alex",
+                Staff::Mod,
+            ),
+        ];
+        for (line, kind, name, staff) in cases {
+            let component = serde_json::json!({"text": "", "extra": [{"text": line}]});
+            let marked = smp_staff_line(line, &component, StaffOrigin::ServerSystem).unwrap();
+            assert_eq!(
+                (marked.kind(), marked.name(), marked.staff),
+                (kind, name, staff)
+            );
+            // No literal signed player or disguised text can acquire a badge.
+            assert!(
+                smp_staff_line(
+                    line,
+                    &component,
+                    player("minecraft:chat", "Alex", "ordinary message", None)
+                )
+                .is_none()
+            );
+            assert!(smp_staff_line(line, &Value::Null, StaffOrigin::ServerSystem).is_none());
+        }
+        for line in [
+            "<Alex> [Admin] Steve joined the game",
+            "<Alex> <[Mod] Steve> hello",
+            "<[Admin] [Mod] Alex> hi",
+            "<[Mod] alex!> hi",
+            "<[Moderator] Alex> hi",
+            "<[mod] Alex> hi",
+            "<[Admin] Alex>",
+            "Server: [Mod] Alex joined the game",
+        ] {
+            let component = serde_json::json!({"text": line});
+            assert!(
+                smp_staff_line(line, &component, StaffOrigin::ServerSystem).is_none(),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn decorated_player_chat_never_parses_a_badge_in_its_body() {
+        let line = "<[Admin] Alex> [Mod] Steve joined the game";
+        let component = serde_json::json!({
+            "translate": "chat.type.text",
+            "with": [{"text": "[Admin] ", "extra": [{"text": "Alex"}]},
+                {"text": "[Mod] Steve joined the game"}],
+        });
+        let marked = smp_staff_line(
+            line,
+            &component,
+            player("minecraft:chat", "Alex", "ordinary message", None),
+        )
+        .unwrap();
+        assert_eq!(
+            marked.event,
+            (
+                Kind::Message,
+                "Alex".into(),
+                "[Mod] Steve joined the game".into(),
+                None
+            ),
+        );
+        assert!(smp_staff_player_candidate(&component, "minecraft:chat"));
+        assert!(!smp_staff_player_candidate(&component, "example:reordered"));
+        for origin in [
+            player("example:reordered", "Alex", "ordinary", None),
+            player("minecraft:chat", "OtherPlayer", "ordinary", None),
+            player("minecraft:chat", "Alex", "[Admin] Alex", None),
+            player("minecraft:chat", "Alex", "ordinary", Some("[Admin] Alex")),
+        ] {
+            assert!(smp_staff_line(line, &component, origin).is_none());
+        }
+        let ordinary = serde_json::json!({
+            "translate": "chat.type.text",
+            "with": ["Alex", {"text": "<[Admin] Steve> hi"}],
+        });
+        assert!(smp_staff_line("literal", &ordinary, StaffOrigin::ServerSystem).is_none());
+        let nested = serde_json::json!({"translate": "unknown", "with": [component]});
+        assert!(smp_staff_line(line, &nested, StaffOrigin::ServerSystem).is_none());
+        let event =
+            serde_json::json!({"translate": "multiplayer.player.left", "with": ["[Mod] Alex"]});
+        assert!(
+            smp_staff_line(
+                "[Mod] Alex left the game",
+                &event,
+                player("minecraft:chat", "Alex", "ordinary message", None)
+            )
+            .is_none()
+        );
+        assert_eq!(
+            smp_staff_line(
+                "[Mod] Alex left the game",
+                &event,
+                StaffOrigin::ServerSystem
+            )
+            .unwrap()
+            .event,
+            (
+                Kind::Presence,
+                "Alex".into(),
+                "Отключился".into(),
+                Some(false)
+            ),
+        );
+        let death = serde_json::json!({"translate": "death.attack.player", "with": ["[Mod] Alex", "[Admin] Steve"]});
+        let marked = smp_staff_line(
+            "[Mod] Alex was slain by [Admin] Steve",
+            &death,
+            StaffOrigin::ServerSystem,
+        )
+        .unwrap();
+        assert_eq!((marked.kind(), marked.name()), (Kind::Death, "Alex"));
+    }
+
+    #[test]
+    fn staff_does_not_change_permissions_replies_or_archive_identity() {
+        let prefs = Preferences {
+            repeats: RepeatMode::Consecutive,
+            ..Preferences::default()
+        };
+        let mut feed = Feed::default();
+        for (at, line) in [
+            (1, "<Alex> hi"),
+            (2, "<[Mod] Alex> hi"),
+            (3, "<[Mod] Alex> hi"),
+            (4, "<[Admin] Alex> hi"),
+        ] {
+            let component = serde_json::json!({"text": line});
+            if let Some(marked) = smp_staff_line(line, &component, StaffOrigin::ServerSystem) {
+                feed.push_smp_staff(line, marked, at, prefs);
+            } else {
+                feed.push_component(line, &component, at, prefs);
+            }
+        }
+        assert_eq!(feed.entries.len(), 3);
+        assert!(
+            feed.entries
+                .iter()
+                .all(|entry| entry.name == "Alex" && entry.original == "hi")
+        );
+        assert_eq!(
+            (feed.entries[1].staff, feed.entries[1].repetitions),
+            (Some(Staff::Mod), 2)
+        );
+        let line = "[Admin] Alex whispers to you: test";
+        let dm = serde_json::json!({"translate": "commands.message.display.incoming", "with": ["[Admin] Alex", "test"]});
+        feed.push_smp_staff(
+            line,
+            smp_staff_line(
+                line,
+                &dm,
+                player("minecraft:msg_command_incoming", "Alex", "test", None),
+            )
+            .unwrap(),
+            5,
+            prefs,
+        );
+        assert_eq!(feed.last_whisper_sender.as_deref(), Some("Alex"));
+        assert_eq!(feed.entries.back().unwrap().channel, Channel::Whisper);
+        let mut restored = Feed::default();
+        restored.restore(&feed.archive(), prefs).unwrap();
+        assert!(
+            restored
+                .entries
+                .iter()
+                .all(|entry| entry.staff.is_none() && entry.name == "Alex")
+        );
+        assert_eq!(restored.last_whisper_sender, None);
+        let presence = "[Mod] Alex joined the game";
+        feed.push_with("Alex joined the game", 6, prefs);
+        feed.push_smp_staff(
+            presence,
+            smp_staff_line(
+                presence,
+                &serde_json::json!({"text": presence}),
+                StaffOrigin::ServerSystem,
+            )
+            .unwrap(),
+            7,
+            prefs,
+        );
+        assert_eq!(
+            feed.entries
+                .iter()
+                .filter(|entry| entry.kind == Kind::Presence)
+                .count(),
+            2
+        );
+    }
+
     #[test]
     fn team_lines_translate_as_player_text_and_keep_their_own_archive_channel() {
         let preferences = Preferences {
@@ -1735,6 +2231,32 @@ mod tests {
         assert_eq!(f.entries[2].kind, Kind::Death);
         assert_eq!(classify("Steve покинул игру").0, Kind::Presence);
         assert_eq!(classify("Steve был убит зомби").0, Kind::Death);
+    }
+    #[test]
+    fn sale_receipts_with_fees_require_consistent_balances_and_system_origin() {
+        let mut f = Feed::default();
+        let line =
+            "Azael_Nya bought your 1 enchanted book for 800 coins (24 coins fee, 776 coins net).";
+        let component = serde_json::json!({"text": line});
+        f.push_component(line, &component, 1, Preferences::default());
+        assert_eq!(f.entries[0].auction, Some(AuctionNotice::Sold));
+        assert_eq!(f.entries[0].channel, Channel::Trade);
+        assert_eq!(
+            auction_notice(
+                "Auction #1 (3 emerald) sold to Steve for 400 coins (12 coins fee, 388 coins net)."
+            ),
+            Some(AuctionNotice::Sold)
+        );
+        let mut player = Feed::default();
+        player.push_player_component(line, &component, 1, Preferences::default());
+        assert_eq!(player.entries[0].auction, None);
+        for fake in [
+            "Alex bought your 1 book for 800 coins (24 coins fee, 775 coins net).",
+            "Alex bought your 1 book for 800 coins (24 coins fee).",
+            "Alex bought your 1 book for 800 coins (24 coins fee, 776 coins net). extra",
+        ] {
+            assert_eq!(auction_notice(fake), None);
+        }
     }
     #[test]
     fn friends_view_includes_existing_important_chat_without_changing_other_tabs() {
