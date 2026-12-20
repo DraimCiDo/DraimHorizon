@@ -9,17 +9,44 @@ use std::{
     collections::BTreeSet,
     sync::{Mutex, OnceLock},
 };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Menu(mod_api::MenuRef),
+    Fallback(Option<mod_api::PlayerRef>, i32),
+}
+
 #[derive(Default)]
 struct State {
     text: input::TextInput,
-    focus: bool,
-    rect: Option<[f32; 4]>,
+    owner: Option<Owner>,
+    field: input::SearchFocus,
     copy: Option<String>,
     paste: bool,
     found: usize,
     total: usize,
     pressed: BTreeSet<i32>,
 }
+impl State {
+    fn observe(&mut self, owner: Option<Owner>) {
+        if self.owner != owner {
+            self.owner = owner;
+            self.field.draw(None);
+            self.paste = false;
+            self.copy = None;
+        }
+    }
+
+    fn current(&mut self, owner: Option<Owner>, rect: Option<[f32; 4]>) -> Option<[f32; 4]> {
+        self.observe(owner);
+        let current = self.field.current(rect);
+        if current.is_none() {
+            self.paste = false;
+            self.copy = None;
+        }
+        current
+    }
+}
+
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     static STATE: OnceLock<Mutex<State>> = OnceLock::new();
     f(&mut STATE
@@ -35,6 +62,34 @@ fn eligible(game: &Game<'_>) -> bool {
             crate::game::claim_borders_inventory_preferences::economic_title(&t.plain())
         })
 }
+fn owner(game: &Game<'_>) -> Option<Owner> {
+    if !eligible(game) {
+        return None;
+    }
+    let player = game.local_player();
+    Some(
+        player
+            .and_then(|player| player.container_menu(game))
+            .map_or_else(
+                || Owner::Fallback(player, game.remote_menu_id()),
+                Owner::Menu,
+            ),
+    )
+}
+
+fn current_rect(game: &Game<'_>, screen: &NativeScreenView<'_>) -> Option<[f32; 4]> {
+    if screen.id != "inventory" {
+        return None;
+    }
+    let (width, height) = game.gui_size();
+    input::search_rect(screen.rect, [width, height])
+}
+
+fn input_rect(game: &Game<'_>) -> Option<[f32; 4]> {
+    game.screen_view_now()
+        .and_then(|screen| current_rect(game, &screen))
+}
+
 fn name(game: &Game<'_>, stack: &ItemStack) -> String {
     let (ns, path) = stack
         .item
@@ -53,28 +108,28 @@ pub(super) fn reset() {
     state(|s| *s = State::default());
 }
 pub(super) fn frame(game: &mut Game<'_>) {
-    if !eligible(game) {
-        state(|s| {
-            s.focus = false;
-            s.rect = None;
-        });
+    let owner = owner(game);
+    if owner.is_none() {
+        state(|s| s.observe(None));
         return;
     }
-    let (paste, copy) = state(|s| {
-        let p = s.paste;
-        s.paste = false;
-        (p, s.copy.take())
-    });
-    if let Some(text) = copy {
-        game.clipboard.set(&text);
-    }
-    if paste {
-        let text = game.clipboard.get();
-        state(|s| {
-            if s.focus {
-                s.text.insert(&text, 96);
+    let (paste, copy) = state(|s| (std::mem::take(&mut s.paste), s.copy.take()));
+    if paste || copy.is_some() {
+        let rect = input_rect(game);
+        let current = state(|s| s.current(owner, rect).is_some());
+        if current {
+            if let Some(text) = copy {
+                game.clipboard.set(&text);
             }
-        });
+            if paste {
+                let text = game.clipboard.get();
+                state(|s| {
+                    if s.field.focused {
+                        s.text.insert(&text, 96);
+                    }
+                });
+            }
+        }
     }
     let query = state(|s| s.text.value.clone());
     let (mut found, mut total) = (0, 0);
@@ -110,15 +165,22 @@ pub(super) fn decorate(game: &Game<'_>, stack: &ItemStack, x: f32, y: f32, batch
     }
 }
 pub(super) fn render(game: &Game<'_>, batch: &mut HudBatch, screen: &NativeScreenView<'_>) {
-    if !eligible(game) {
-        return;
-    }
-    let Some(rect) = input::search_rect(screen.rect, [batch.width, batch.height]) else {
-        return;
-    };
+    let owner = owner(game);
+    let rect = owner.and_then(|_| input::search_rect(screen.rect, [batch.width, batch.height]));
     state(|s| {
-        s.rect = Some(rect);
-        ui::button_base(game, batch, rect, "inventory-search", s.focus, screen.mouse);
+        let _ = s.current(owner, rect);
+        s.field.draw(rect);
+        let Some(rect) = rect else {
+            return;
+        };
+        ui::button_base(
+            game,
+            batch,
+            rect,
+            "inventory-search",
+            s.field.focused,
+            screen.mouse,
+        );
         ui::icon(
             game,
             batch,
@@ -151,7 +213,7 @@ pub(super) fn render(game: &Game<'_>, batch: &mut HudBatch, screen: &NativeScree
             }
             .into()
         };
-        if s.focus {
+        if s.field.focused {
             shown = s.text.value[..s.text.cursor].to_owned() + "│" + &s.text.value[s.text.cursor..];
         }
         while game.native_text_width(&shown) > width && shown.chars().count() > 1 {
@@ -163,7 +225,11 @@ pub(super) fn render(game: &Game<'_>, batch: &mut HudBatch, screen: &NativeScree
             batch,
             &shown,
             [rect[0] + 18., rect[1] + 5.],
-            if has || s.focus { 0xe3ebf3 } else { 0x9aacc0 },
+            if has || s.field.focused {
+                0xe3ebf3
+            } else {
+                0x9aacc0
+            },
             false,
         );
         if !count.is_empty() {
@@ -186,7 +252,7 @@ pub(super) fn render(game: &Game<'_>, batch: &mut HudBatch, screen: &NativeScree
                 screen.mouse,
             );
         }
-        if crate::game::claim_borders_ui_style::contains(rect, screen.mouse) && !s.focus {
+        if crate::game::claim_borders_ui_style::contains(rect, screen.mouse) && !s.field.focused {
             ui::tooltip(
                 game,
                 batch,
@@ -212,25 +278,23 @@ pub(super) fn mouse(
     button: i32,
     canceled: &mut bool,
 ) -> bool {
-    if !eligible(game) {
-        return false;
-    }
+    let owner = owner(game);
+    let rect = owner.and_then(|_| current_rect(game, screen));
     state(|s| {
-        if s.rect
-            .is_some_and(|r| crate::game::claim_borders_ui_style::contains(r, screen.mouse))
+        if let Some(r) = s.current(owner, rect)
+            && crate::game::claim_borders_ui_style::contains(r, screen.mouse)
         {
             *canceled = true;
             s.pressed.insert(button);
             if button == 0 {
-                let r = s.rect.unwrap();
                 if !s.text.value.is_empty() && screen.mouse[0] >= r[0] + r[2] - 17. {
                     s.text = input::TextInput::default();
                 }
-                s.focus = true;
+                s.field.focused = true;
             }
             true
         } else {
-            s.focus = false;
+            s.field.focused = false;
             false
         }
     })
@@ -246,23 +310,25 @@ pub(super) fn release(button: i32, canceled: &mut bool) -> bool {
     })
 }
 pub(super) fn key(game: &Game<'_>, key: &str, canceled: &mut bool) -> bool {
-    if !eligible(game) {
-        return false;
-    }
+    let owner = owner(game);
+    let rect = owner.and_then(|_| input_rect(game));
     state(|s| {
+        if s.current(owner, rect).is_none() {
+            return false;
+        }
         if key == "key.keyboard.f" && game.modifiers.control_key() {
-            s.focus = true;
+            s.field.focused = true;
             s.text.anchor = Some(0);
             s.text.cursor = s.text.value.len();
             *canceled = true;
             return true;
         }
-        if !s.focus {
+        if !s.field.focused {
             return false;
         }
         *canceled = true;
         if matches!(key, "key.keyboard.escape" | "key.keyboard.enter") {
-            s.focus = false;
+            s.field.focused = false;
             return true;
         }
         match s.text.key(
@@ -278,11 +344,10 @@ pub(super) fn key(game: &Game<'_>, key: &str, canceled: &mut bool) -> bool {
     })
 }
 pub(super) fn character(game: &Game<'_>, ch: char, canceled: &mut bool) -> bool {
-    if !eligible(game) {
-        return false;
-    }
+    let owner = owner(game);
+    let rect = owner.and_then(|_| input_rect(game));
     state(|s| {
-        if !s.focus {
+        if s.current(owner, rect).is_none() || !s.field.focused {
             return false;
         }
         *canceled = true;
