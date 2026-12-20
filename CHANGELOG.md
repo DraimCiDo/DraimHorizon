@@ -1,5 +1,9 @@
 # История версий
 
+## 1.4.3
+
+- Make walking and mining path regression tests independent of runner scheduling while retaining and testing the production time limits.
+
 ## 1.4.2
 
 - Show Horizon SMP nearby chat (`[Nearby] name: text`) as player messages with incoming translation, and translate only the text of a typed `/pc` message.
