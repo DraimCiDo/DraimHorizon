@@ -1,5 +1,9 @@
 # История версий
 
+## 1.4.4
+
+- Require a verified, distinct previous Full build for live upgrade results in the offline Sunrise acceptance ledger. A reinstall cannot count as an upgrade, and blocked drafts remain readable.
+
 ## 1.4.3
 
 - Add an offline tool to compare fresh and upgraded Sunrise Full manual acceptance records without treating package validation as a launcher or gameplay pass.

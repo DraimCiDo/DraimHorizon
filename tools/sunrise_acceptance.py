@@ -27,20 +27,20 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def candidate_file(commit, name):
+def commit_file(commit, name, role):
     result = subprocess.run(["git", "show", f"{commit}:{name}"], cwd=ROOT, capture_output=True, env=GIT_ENV)
-    require(result.returncode == 0, f"Candidate or {name} not present in this checkout.")
+    require(result.returncode == 0, f"{role.capitalize()} or {name} not present in this checkout.")
     return result.stdout.decode("utf-8")
 
 
-def identity(commit, artifact, expected):
-    require(re.fullmatch(r"[a-f0-9]{40}", commit), "Use the full candidate Git commit SHA.")
+def identity(commit, artifact, expected, role="candidate"):
+    require(re.fullmatch(r"[a-f0-9]{40}", commit), f"Use the full {role} Git commit SHA.")
     obj = subprocess.run(["git", "cat-file", "-t", commit], cwd=ROOT, capture_output=True, env=GIT_ENV)
-    require(obj.stdout.strip() == b"commit", "Candidate must be a locally available commit.")
-    pin = json.loads(candidate_file(commit, "compatibility.json"))["sunrise"]
+    require(obj.stdout.strip() == b"commit", f"{role.capitalize()} must be a locally available commit.")
+    pin = json.loads(commit_file(commit, "compatibility.json", role))["sunrise"]
     require(pin["channel"] == "dev" and re.fullmatch(r"[0-9a-f]{40}", pin["revision"]),
-            "Candidate has no pinned Sunrise Dev revision.")
-    version = tomllib.loads(candidate_file(commit, "Cargo.toml"))["package"]["version"]
+            f"{role.capitalize()} has no pinned Sunrise Dev revision.")
+    version = tomllib.loads(commit_file(commit, "Cargo.toml", role))["package"]["version"]
     require(re.fullmatch(r"[0-9a-fA-F]{64}", expected), "Expected Full SHA-256 must be 64 hex digits.")
     require(artifact.suffix.lower() == ".smod", "Select the Full Sunrise .smod.")
     with artifact.open("rb") as stream:
@@ -54,18 +54,18 @@ def identity(commit, artifact, expected):
     require(manifest.get("id") == "draimhorizon" and manifest.get("name") == "DraimHorizon",
             "Wrong package identity; the Test Preview is not the Full package.")
     require(manifest.get("version") == version and manifest["native"].get("sunrise") == pin["revision"],
-            "Artifact version or Sunrise Dev revision differs from the candidate.")
+            f"Artifact version or Sunrise Dev revision differs from the {role}.")
     return {"commit": commit, "version": version, "sunrise_dev": pin["revision"], "full_sha256": digest}
 
 
-def template(target):
+def template(target, baseline=None):
     return {"candidate": target, "profiles": {
-        profile: {"alias": "", "observed_dev": "", **({"previous_version": ""} if profile == "upgraded" else {}),
+        profile: {"alias": "", "observed_dev": "", **({"baseline": baseline} if profile == "upgraded" else {}),
                   "cases": {case: {"status": "blocked", "evidence": "Not run."} for case in CASES}}
         for profile in PROFILES}}
 
 
-def check(report, target):
+def check(report, target, baseline=None):
     require(report["candidate"] == target, "Report identity does not match the candidate and artifact.")
     profiles = report["profiles"]
     require(isinstance(profiles, dict) and set(profiles) == set(PROFILES), "Use both fresh and upgraded profiles.")
@@ -90,8 +90,10 @@ def check(report, target):
             require(run["observed_dev"] == target["sunrise_dev"],
                     f"A live result requires the observed pinned Dev revision: {profile}. Use blocked if unavailable.")
             if profile == "upgraded":
-                require(isinstance(run["previous_version"], str) and run["previous_version"].strip(),
-                        "Record the previous version of the isolated upgraded profile.")
+                require(baseline is not None,
+                        "An upgraded live result requires a verified baseline commit and Full package; use blocked if unavailable.")
+                require(run.get("baseline") == baseline,
+                        "Report baseline identity does not match the baseline commit and Full package.")
         if cases["launcher_load"]["status"] != "pass":
             require("pass" not in live,
                     f"A live case cannot pass without a successful launcher load: {profile}.")
@@ -115,15 +117,25 @@ def main():
     parser.add_argument("--commit", required=True, help="Full candidate commit available in this repository")
     parser.add_argument("--artifact", type=Path, required=True, help="Exact Full .smod from that candidate")
     parser.add_argument("--full-sha256", required=True, help="Independent expected digest of that candidate's Full build")
+    parser.add_argument("--baseline-commit", help="Full Git commit of the build used before upgrading")
+    parser.add_argument("--baseline-artifact", type=Path, help="Exact pre-upgrade Full .smod")
+    parser.add_argument("--baseline-full-sha256", help="Independent expected digest of the pre-upgrade Full build")
     args = parser.parse_args()
     target = identity(args.commit, args.artifact, args.full_sha256)
+    baseline = None
+    inputs = (args.baseline_commit, args.baseline_artifact, args.baseline_full_sha256)
+    if any(value is not None for value in inputs):
+        require(all(inputs), "Supply all three baseline options together.")
+        baseline = identity(*inputs, role="baseline")
+        require(baseline["commit"] != target["commit"] and baseline["full_sha256"] != target["full_sha256"],
+                "The baseline commit and Full SHA-256 must both differ from the candidate.")
     if args.action == "init":
         with args.report.open("x", encoding="utf-8") as file:
-            json.dump(template(target), file, indent=2)
+            json.dump(template(target, baseline), file, indent=2)
             file.write("\n")
         print("Draft created; no launcher or gameplay tests have been run.")
         return 0
-    return check(json.loads(args.report.read_text(encoding="utf-8")), target)
+    return check(json.loads(args.report.read_text(encoding="utf-8")), target, baseline)
 
 
 if __name__ == "__main__":
