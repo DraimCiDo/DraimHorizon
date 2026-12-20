@@ -57,7 +57,7 @@ jobs:
         run: |
           python3 tools/package_flat.py sunrise
           python3 tools/sunrise.py smod-check --fetch
-      - uses: actions/upload-artifact@v8
+      - uses: actions/upload-artifact@v7
         with:
           name: sunrise-full-${{ github.event.pull_request.head.sha }}
           path: |
