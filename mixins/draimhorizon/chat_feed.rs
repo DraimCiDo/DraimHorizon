@@ -302,6 +302,13 @@ impl Staff {
             Self::Admin => language.text("[Админ]", "[Admin]"),
         }
     }
+
+    pub fn color(self) -> u32 {
+        match self {
+            Self::Mod => 0x6fb8ff,
+            Self::Admin => 0xff7a6b,
+        }
+    }
 }
 
 type Event = (Kind, String, String, Option<bool>);
@@ -355,6 +362,17 @@ impl Entry {
             Some(staff) => format!("{} {}", staff.label(language), self.name).into(),
             None => self.name.as_str().into(),
         }
+    }
+
+    pub fn split_badge<'a>(&self, value: &'a str) -> Option<(&'a str, &'static str, &'a str)> {
+        let staff = self.staff?;
+        [Language::English, Language::Russian]
+            .into_iter()
+            .find_map(|language| {
+                let badge = staff.label(language);
+                let at = value.find(&format!("{badge} {}", self.name))?;
+                Some((&value[..at], badge, &value[at + badge.len()..]))
+            })
     }
 
     /// Layout and painting must use the same localized prefix, including the original badge.

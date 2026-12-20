@@ -166,6 +166,10 @@ reason = "Sunrise sends the login brand from a lower crate; since Nightly ed3ac1
 drop = true
 reason = "since Nightly 520fc48 auto-reconnect lives in the sunrise-reconnect platform layer, with the same refusal policy; no client-side hook remains"
 
+[injection.chat-staff-origin]
+drop = true
+reason = "the public chat adapter verifies the sender UUID, roster and message body directly"
+
 # `settings.extras.auto_reconnect` went with it: the switch and its Extras row belong to
 # sunrise-reconnect now, so the mod's own Auto-reconnect toggle goes. Two switches, one of them
 # inert, would disagree, and the mod crate cannot reach the platform store that owns the state.

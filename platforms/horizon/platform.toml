@@ -20,6 +20,14 @@ params = { batch = "draw" }
 target = "horizon_client::game::native_hooks::base::Game<'_>::native_tooltip_component_draw"
 params = { batch = "draw" }
 
+[injection.reconnect-after-disconnect]
+drop = true
+reason = "the pinned Nightly routes reconnects through the engine connection hooks; the native setting and retry tracker handle the lifecycle, and the tracker is outside the SDK replacement catalog"
+
+[module_override.reconnect-policy]
+drop = true
+reason = "the Horizon engine connection hooks now own the retry policy"
+
 # Modules whose Horizon file lives in a lower Sunrise crate must sit in the game crate
 # (E_MIXIN_MODULE_DESTINATION). Per-module overrides: `drop` removes the row (its code moved to
 # the mod crate: overlay/crate/*.rs), `file` relocates it into game.rs.

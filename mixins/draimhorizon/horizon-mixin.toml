@@ -614,6 +614,22 @@ bindings = [
 ]
 
 [[injection]]
+id = "chat-staff-origin"
+kind = "RETURN"
+target = "horizon_client::game::remote::chat_received::Game<'_>::chat_received"
+helper = "chat_staff_hook.rs"
+bindings = [
+  { name = "accepted", ty = "bool", value = "$value" },
+  { name = "game", ty = "&crate::game::Game<'_>", value = "&*self" },
+  { name = "system", ty = "bool", value = "system" },
+  { name = "overlay", ty = "bool", value = "overlay" },
+  { name = "sender", ty = "u128", value = "sender" },
+  { name = "chat_type", ty = "Option<i32>", value = "chat_type" },
+  { name = "player", ty = "Option<&mod_api::PlayerChatInfo>", value = "player" },
+  { name = "line", ty = "&horizon_client::text::Text", value = "&*line" },
+]
+
+[[injection]]
 id = "chat-cards"
 kind = "HEAD"
 cancellable = true

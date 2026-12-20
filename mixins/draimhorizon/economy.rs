@@ -1451,21 +1451,7 @@ impl Book {
     /// Merges one observed lot by its number. False when the cache is full of other lots.
     pub fn observe_lot(&mut self, l: Listing) -> bool {
         if self.listings.len() >= MAX_LISTINGS && !self.listings.contains_key(&l.id) {
-            // Pruning needs proof of a complete walk, so a full cache makes room by giving up
-            // the oldest saved lot the current walk has not seen, never one it has.
-            let generation = self.generation;
-            let oldest = self
-                .listings
-                .values()
-                .filter(|o| o.generation != generation)
-                .min_by_key(|o| (o.seen, o.id))
-                .map(|o| o.id);
-            match oldest {
-                Some(old) => {
-                    self.forget_lot(old);
-                }
-                None => return false,
-            }
+            return false;
         }
         self.listings.insert(l.id, l);
         true
@@ -2343,33 +2329,26 @@ mod cache_tests {
         assert_eq!(stable_order(&[1, 1, 2], &[1, 2]), vec![1, 2]);
     }
     #[test]
-    fn a_full_cache_makes_room_by_dropping_the_oldest_unseen_saved_lot() {
+    fn a_full_cache_preserves_saved_lots_during_an_incomplete_refresh() {
         let mut book = Book::default();
-        for id in 0..5000u64 {
-            let mut l = lot(id, 100, 3_600_000);
-            l.seen = NOW + id;
-            book.observe_lot(l);
+        for id in 0..MAX_LISTINGS as u64 {
+            assert!(book.observe_lot(lot(id, 100, 3_600_000)));
         }
         let mut book = restored(&book, NOW);
         book.begin_walk();
         let g = book.generation;
-        assert!(book.observe_lot(Listing {
+        assert!(!book.observe_lot(Listing {
             generation: g,
             ..lot(9000, 5, 3_600_000)
         }));
-        assert_eq!(book.listings.len(), 5000);
-        assert!(
-            !book.listings.contains_key(&0),
-            "the oldest saved lot made room"
-        );
-        assert!(book.listings.contains_key(&1));
-        // Lots the walk has seen are never evicted by later ones.
-        for id in 0..5000u64 {
-            book.listings.entry(id).and_modify(|l| l.generation = g);
-        }
-        assert!(!book.observe_lot(Listing {
+        assert!(book.observe_lot(Listing {
             generation: g,
-            ..lot(9001, 5, 3_600_000)
+            ..lot(1, 5, 3_600_000)
         }));
+        book.finish_scan(false, NOW);
+        assert_eq!(book.listings.len(), MAX_LISTINGS);
+        assert!(book.listings.contains_key(&0));
+        assert_eq!(book.listings[&1].cost, 5);
+        assert!(!book.complete_scan);
     }
 }

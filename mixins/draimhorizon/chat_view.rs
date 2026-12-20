@@ -35,6 +35,7 @@ pub(super) struct Settings {
 }
 struct State {
     feed: model::Feed,
+    pending_staff: Option<(usize, serde_json::Value, model::StaffLine)>,
     archive: Option<archive::Worker>,
     archive_scope: Option<String>,
     archive_generation: u64,
@@ -66,6 +67,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             feed: model::Feed::default(),
+            pending_staff: None,
             archive: None,
             archive_scope: None,
             archive_generation: 0,
@@ -467,6 +469,7 @@ pub(super) fn reset() {
         s.archive_snapshot = None;
         s.archive_loading = false;
         s.feed.clear();
+        s.pending_staff = None;
         s.tabs = model::Tabs::default();
         s.tab_hits.clear();
         s.nickname_query = None;
@@ -485,6 +488,14 @@ pub(super) fn capture_content(
     source: horizon_client::chat::ChatSource,
 ) {
     use horizon_client::chat::ChatSource;
+    let pending = state(|s| s.pending_staff.take());
+    let staff = pending
+        .filter(|(owner, component, _)| {
+            source != ChatSource::Client
+                && *owner == std::ptr::from_ref(game) as usize
+                && *component == text.component()
+        })
+        .map(|(_, _, staff)| staff);
     let component = match source {
         ChatSource::Server => Some((text.component(), true)),
         ChatSource::Player
@@ -499,7 +510,17 @@ pub(super) fn capture_content(
         }
         _ => None,
     };
-    capture_inner(game, &text.plain(), component.as_ref(), false);
+    capture_inner(game, &text.plain(), component.as_ref(), staff, false);
+}
+
+pub(in crate::game) fn observe_staff(
+    game: &Game<'_>,
+    message: Option<(serde_json::Value, model::StaffLine)>,
+) {
+    state(|s| {
+        s.pending_staff =
+            message.map(|(component, staff)| (std::ptr::from_ref(game) as usize, component, staff));
+    });
 }
 /// Whether a line of public chat is dropped on arrival because "global chat off" is on and the
 /// sender is neither a friend nor an important player. Whispers, system lines and events are
@@ -517,15 +538,17 @@ pub(super) fn global_hidden(game: &Game<'_>, text: &str) -> bool {
     })
 }
 pub(super) fn capture(game: &Game<'_>, text: &str) {
-    capture_inner(game, text, None, false);
+    state(|s| s.pending_staff = None);
+    capture_inner(game, text, None, None, false);
 }
 pub(super) fn capture_local(game: &Game<'_>, text: &str) {
-    capture_inner(game, text, None, true);
+    capture_inner(game, text, None, None, true);
 }
 fn capture_inner(
     game: &Game<'_>,
     text: &str,
     component: Option<&(serde_json::Value, bool)>,
+    staff: Option<model::StaffLine>,
     local: bool,
 ) {
     if !game.native_on(claims::ID) {
@@ -547,14 +570,17 @@ fn capture_inner(
         } else {
             None
         };
-        let added = match component {
-            Some((component, true)) => s.feed.push_component(text, component, now, preferences),
-            Some((component, false)) => {
+        let added = match (staff, component) {
+            (Some(staff), _) => s.feed.push_smp_staff(text, staff, now, preferences),
+            (None, Some((component, true))) => {
+                s.feed.push_component(text, component, now, preferences)
+            }
+            (None, Some((component, false))) => {
                 s.feed
                     .push_player_component(text, component, now, preferences)
             }
-            None if local => s.feed.push_local(text, now, preferences),
-            None => s.feed.push_with(text, now, preferences),
+            (None, None) if local => s.feed.push_local(text, now, preferences),
+            (None, None) => s.feed.push_with(text, now, preferences),
         };
         if added.is_some()
             && let Some(entry) = s.feed.entries.back()
@@ -751,6 +777,33 @@ pub(super) fn mouse(
     }
 }
 
+/// `text`, but a staff badge word inside `value` sits on a pill in its rank colour.
+fn sender_text(
+    game: &Game<'_>,
+    batch: &mut HudBatch,
+    entry: &model::Entry,
+    value: &str,
+    position: [f32; 2],
+    rgb: u32,
+    alpha: f32,
+) {
+    let [x, y] = position;
+    let (Some(rank), Some((before, badge, after))) = (entry.staff, entry.split_badge(value)) else {
+        text(game, batch, value, position, rgb, alpha);
+        return;
+    };
+    text(game, batch, before, position, rgb, alpha);
+    let bx = x + game.native_text_width(before);
+    let bw = game.native_text_width(badge);
+    ui::fill(
+        game,
+        batch,
+        [bx - 1.0, y - 1.0, bw + 2.0, 10.0],
+        ((alpha * 80.0) as u32) << 24 | rank.color(),
+    );
+    text(game, batch, badge, [bx, y], rank.color(), alpha);
+    text(game, batch, after, [bx + bw, y], rgb, alpha);
+}
 fn text(
     game: &Game<'_>,
     batch: &mut HudBatch,
@@ -865,12 +918,21 @@ fn draw_card(
                     );
                     tx += 15.0;
                 }
-                text(game, batch, row, [tx, y + metrics.text_y], color, alpha);
+                sender_text(
+                    game,
+                    batch,
+                    entry,
+                    row,
+                    [tx, y + metrics.text_y],
+                    color,
+                    alpha,
+                );
                 return;
             }
-            text(
+            sender_text(
                 game,
                 batch,
+                entry,
                 row,
                 [tx, y + metrics.text_y],
                 if entry.kind == model::Kind::Death {
@@ -888,7 +950,7 @@ fn draw_card(
             if i == 0
                 && let Some(body) = row.strip_prefix(&prefix)
             {
-                text(game, batch, &prefix, [tx, line_y], color, alpha);
+                sender_text(game, batch, entry, &prefix, [tx, line_y], color, alpha);
                 text(
                     game,
                     batch,
@@ -915,7 +977,15 @@ fn draw_card(
             );
         }
     } else {
-        text(game, batch, &name, [tx, y + metrics.header_y], color, alpha);
+        sender_text(
+            game,
+            batch,
+            entry,
+            &name,
+            [tx, y + metrics.header_y],
+            color,
+            alpha,
+        );
         if entry.show_original {
             text(
                 game,
