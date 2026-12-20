@@ -813,7 +813,7 @@ pub struct Opportunity {
 fn fresh(at: u64, now: u64, ttl: i64) -> bool {
     now >= at && now - at <= ttl as u64 * 1000
 }
-fn quote_line(text: &str) -> Option<(Option<Coins>, Option<Coins>)> {
+pub(crate) fn quote_line(text: &str) -> Option<(Option<Coins>, Option<Coins>)> {
     let text = text.trim().trim_end_matches('.');
     let text = text
         .strip_prefix("Price: ")
@@ -861,7 +861,7 @@ fn quote_line(text: &str) -> Option<(Option<Coins>, Option<Coins>)> {
     }
     (buy.is_some() || sell.is_some()).then_some((buy, sell))
 }
-fn valid_seller(name: &str) -> bool {
+pub(crate) fn valid_seller(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 16
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -901,7 +901,7 @@ pub fn listing(label: &str, item: &str, now: u64, generation: u64) -> Option<Lis
         generation,
     })
 }
-fn duration(raw: &str) -> Option<u64> {
+pub(crate) fn duration(raw: &str) -> Option<u64> {
     let mut total = 0u64;
     let mut digits = String::new();
     for c in raw.chars() {

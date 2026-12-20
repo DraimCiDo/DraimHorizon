@@ -1,0 +1,58 @@
+name: sunrise-verify
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/sunrise-verify.yml'
+      - 'compatibility.json'
+      - 'rust-toolchain.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'LICENSE'
+      - 'mixins/**'
+      - 'platforms/sunrise/**'
+      - 'src/**'
+      - 'tools/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sunrise-verify-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sunrise-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      DRAIM_TARGET: sunrise
+      RUSTUP_TOOLCHAIN: '1.99.1'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install Rust
+        run: rustup toolchain install 1.99.1 --profile minimal
+      - name: Check version and published Sunrise pin
+        run: |
+          python3 tools/version.py check
+          python3 tools/compatibility.py --sunrise-only --strict-sunrise
+      - name: Package and validate Sunrise Full
+        env:
+          DRAIM_PROFILE: full
+        run: |
+          python3 tools/package_flat.py sunrise
+          python3 tools/sunrise.py smod-check --fetch

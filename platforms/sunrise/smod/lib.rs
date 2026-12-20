@@ -18,6 +18,11 @@ struct Mod {
 
 impl Mod {
     fn connection_boundary(&self) {
+        public_economy::reset_receipts();
+        public_schematic_keys::reset();
+        public_schematic_capture::reset();
+        public_schematic_verify::reset();
+        public_map_art::reset();
         public_claims::leave();
         native_session::clear();
         self.session.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -66,6 +71,10 @@ impl Hooks for Mod {
         public_click::release(host);
         public_player_helpers::tick(host);
         public_schematic_keys::tick(host);
+        public_schematic_ghost::tick(&*host);
+        public_schematic_capture::tick(host);
+        public_schematic_verify::tick(host);
+        public_map_art::tick(host);
         public_chat::tick(&*host);
         if !TEST_PREVIEW { public_claims_memory::tick(host); }
         public_outgoing::tick(host);
@@ -87,6 +96,7 @@ impl Hooks for Mod {
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
         public_minimap::draw(host, event.draw);
         public_hud::draw(host, event.draw);
+        public_schematic_panel::draw_hud(host, event.draw);
         public_teleport::draw(host, event.draw);
         public_server_ui::draw(host, event.draw);
     }
@@ -125,10 +135,14 @@ impl Hooks for Mod {
     fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut mod_api::SubmitCustomGeometryEvent<'_>) {
         public_claim_borders::submit(host, event.draw);
         public_ore::submit(host, event.draw);
+        public_schematic_anchor::submit(host, event.view, event.draw);
+        public_schematic_ghost::submit(host, event.view, event.draw);
+        public_schematic_capture::submit(host, event.view, event.draw);
     }
 
     fn client_packet(&self, host: &mut dyn ClientHost, event: &mut mod_api::ClientPacketEvent<'_>) {
         public_server_ui::packet(&*host, event.packet.id.as_str());
+        public_commerce_preview::packet(&*host, event.packet.id.as_str());
     }
 
     fn input_key(&self, host: &mut dyn ClientHost, event: &mut mod_api::InputKeyEvent<'_>) {
@@ -140,7 +154,7 @@ impl Hooks for Mod {
         host: &mut dyn ClientHost,
         event: &mut ClientChatReceivedEvent<'_>,
     ) -> mod_api::Flow {
-        if public_chat::received(&*host, event.system, event.overlay, event.message) {
+        if public_chat::received(&*host, event) {
             mod_api::Flow::Cancel
         } else {
             mod_api::Flow::Continue
@@ -171,6 +185,7 @@ impl Hooks for Mod {
         public_chat_view::screen_shown(event.screen, true);
         public_inventory_search::shown(host, event.screen);
         public_inventory_sort::shown(host, event.screen);
+        public_commerce_preview::shown(host, event.screen);
         if event.screen.id == "chat" && host.on("draimhorizon") {
             public_outgoing::layout_input(event.screen, event.widgets);
         }
@@ -183,6 +198,7 @@ impl Hooks for Mod {
         public_menu::closing(event.screen);
         public_inventory_search::closing(event.screen);
         public_inventory_sort::closing(event.screen);
+        public_commerce_preview::closing(event.screen);
     }
     fn screen_mouse_scrolled_pre(
         &self,
@@ -190,6 +206,9 @@ impl Hooks for Mod {
         event: &mut ScreenMouseScrolledPreEvent<'_>,
     ) -> mod_api::Flow {
         if event.screen.id == "inventory" && public_inventory_sort::editing() { return mod_api::Flow::Cancel; }
+        if public_commerce_preview::catalogue_scrolled(&*host, event.screen, event.scroll[1]) {
+            return mod_api::Flow::Cancel;
+        }
         if public_map::scrolled(&*host, event.screen, event.scroll[1]) {
             return mod_api::Flow::Cancel;
         }
@@ -230,11 +249,27 @@ impl Hooks for Mod {
         if public_teleport::pressed(&*host, event.screen, event.button) {
             return mod_api::Flow::Cancel;
         }
+        if public_commerce_preview::review_pressed(
+            event.screen, event.button, event.modifiers, event.double_click,
+        ) {
+            return mod_api::Flow::Cancel;
+        }
         if public_chat_view::pressed(&*host, event.screen, event.button) {
             mod_api::Flow::Cancel
         } else {
+            public_commerce_preview::page_pressed(
+                &*host, event.screen, event.button, event.modifiers, event.double_click,
+            );
             mod_api::Flow::Continue
         }
+    }
+
+    fn screen_mouse_button_pressed_post(
+        &self,
+        host: &mut dyn ClientHost,
+        event: &mut mod_api::ScreenMouseButtonPressedPostEvent<'_>,
+    ) {
+        public_commerce_preview::page_post(&*host, event.screen, event.was_click_handled);
     }
 
     fn screen_mouse_button_released_pre(
@@ -242,7 +277,8 @@ impl Hooks for Mod {
         host: &mut dyn ClientHost,
         event: &mut mod_api::ScreenMouseButtonReleasedPreEvent<'_>,
     ) -> mod_api::Flow {
-        if public_map::released(&*host, event.screen, event.button)
+        if public_commerce_preview::review_released(host, event.screen, event.button, event.modifiers)
+            || public_map::released(&*host, event.screen, event.button)
             || public_inventory_search::released(&*host, event.screen, event.button)
             || public_inventory_sort::released(event.button) {
             mod_api::Flow::Cancel
@@ -346,6 +382,7 @@ impl Hooks for Mod {
         }
         public_inventory_search::draw(host, event.screen, event.draw);
         public_inventory_sort::draw(host, event.screen, event.draw);
+        public_commerce_preview::draw(host, event.screen, event.draw);
         // The outgoing-translation button on the chat screen.
         if event.screen.id == "chat" && host.on("draimhorizon") {
             public_chat_view::draw_on_screen(host, event.draw, |host, ui| {
@@ -403,6 +440,13 @@ impl Hooks for Mod {
         }
         mod_api::Flow::Continue
     }
+    fn client_resources_reloaded(&self, _: &dyn mod_api::ClientReloadHost, _: &mut mod_api::ClientResourcesReloadedEvent) {
+        public_schematic_ghost::reload_models();
+        public_schematic_capture::reload();
+        public_schematic_verify::reset();
+        public_map_art::reset();
+    }
+
     fn client_stopping(&self, _: &mut dyn ClientHost, _: &mut mod_api::ClientStoppingEvent) {
         public_chat::finish();
         public_map::finish();
@@ -412,6 +456,9 @@ impl Hooks for Mod {
     fn client_level_unload(&self, host: &mut dyn ClientHost, _: &mut ClientLevelUnloadEvent<'_>) {
         public_click::suspend(host);
         public_schematic_keys::reset();
+        public_schematic_capture::reset();
+        public_schematic_verify::reset();
+        public_map_art::reset();
         public_player_helpers::cancel(host);
         seed_world::reset();
         public_click::reset();
@@ -431,6 +478,7 @@ impl Hooks for Mod {
         public_teleport::reset();
         public_trust::reset();
         public_typed::reset();
+        public_economy::reset_receipts();
         public_chat_view::reset();
         public_outgoing::reset();
         public_translation_editor::reset();

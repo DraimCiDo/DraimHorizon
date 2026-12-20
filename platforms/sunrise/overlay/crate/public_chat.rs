@@ -9,9 +9,13 @@ use crate::{
     translation_plan as plan,
     translation_text::TargetLanguage,
 };
-use mod_api::{ClientHost, CommandArgumentValue, CommandInvocation, Text, text::TextContent};
+use mod_api::{
+    ClientChatReceivedEvent, ClientHost, CommandArgumentValue, CommandInvocation, Text,
+    text::TextContent,
+};
 use serde_json::{Map, Value, json};
 use std::{
+    ops::ControlFlow,
     path::PathBuf,
     sync::{
         Mutex,
@@ -168,15 +172,17 @@ impl State {
                 })
     }
 
-    /// Record one line, keeping the reader's place while they scroll history.
+    #[cfg(test)]
     fn capture(&mut self, line: &str, component: Option<(&Value, bool)>, show_players: bool) {
-        self.record(line, component, false, show_players);
+        self.record(line, component, None, false, show_players);
     }
 
+    /// Record one line, keeping the reader's place while they scroll history.
     fn record(
         &mut self,
         line: &str,
         component: Option<(&Value, bool)>,
+        staff: Option<model::StaffLine>,
         local: bool,
         show_players: bool,
     ) {
@@ -193,14 +199,17 @@ impl State {
                     .map(|e| e.id)
             })
             .flatten();
-        let added = match component {
-            Some((component, true)) => self.feed.push_component(line, component, now, preferences),
-            Some((component, false)) => {
+        let added = match (component, staff) {
+            (_, Some(staff)) => self.feed.push_smp_staff(line, staff, now, preferences),
+            (Some((component, true)), None) => {
+                self.feed.push_component(line, component, now, preferences)
+            }
+            (Some((component, false)), None) => {
                 self.feed
                     .push_player_component(line, component, now, preferences)
             }
-            None if local => self.feed.push_local(line, now, preferences),
-            None => self.feed.push_with(line, now, preferences),
+            (None, None) if local => self.feed.push_local(line, now, preferences),
+            (None, None) => self.feed.push_with(line, now, preferences),
         };
         if added.is_some()
             && let Some(entry) = self.feed.entries.back()
@@ -561,25 +570,78 @@ pub fn local(line: &str) {
         return;
     };
     if let Some(s) = guard.as_mut().filter(|s| s.loaded) {
-        s.record(line, None, true, true);
+        s.record(line, None, None, true, true);
     }
+}
+
+fn staff_at_ingress(
+    host: &dyn ClientHost,
+    event: &ClientChatReceivedEvent<'_>,
+    line: &str,
+    component: &Value,
+) -> Option<model::StaffLine> {
+    if crate::TEST_PREVIEW || !on_horizon(host) {
+        return None;
+    }
+    if event.system {
+        return if event.sender == 0 && event.player_message.is_none() {
+            model::smp_staff_line(line, component, model::StaffOrigin::ServerSystem)
+        } else {
+            None
+        };
+    }
+    let chat_type = event.chat_type?;
+    let message = event.player_message?;
+    if event.sender == 0 || !model::smp_staff_player_candidate(component, chat_type) {
+        return None;
+    }
+    // A real player event supplies a UUID and a separate body, but the chat registry can
+    // reorder decoration arguments. Confirm the player against the current Tab roster;
+    // no visible row or an unavailable roster is not sufficient identity evidence.
+    let tab = host.client_session().client_tab_list().ok()??;
+    let unsigned = message
+        .unsigned_content
+        .as_ref()
+        .map(|text| host.text_string(text));
+    let mut marked = None;
+    let _ = tab.visit_entries(&mut |row| {
+        if row.uuid() != event.sender {
+            return ControlFlow::Continue(());
+        }
+        marked = model::smp_staff_line(
+            line,
+            component,
+            model::StaffOrigin::Player {
+                chat_type,
+                roster_name: row.name(),
+                typed_body: &message.body,
+                unsigned_body: unsigned.as_deref(),
+            },
+        );
+        ControlFlow::Break(())
+    });
+    marked
 }
 
 /// A line from the server, before it shows. Returns true to drop it: public chat that
 /// "global chat off" hides. Everything else is recorded and left to the game.
-pub fn received(host: &dyn ClientHost, system: bool, overlay: bool, message: &Text) -> bool {
+pub fn received(host: &dyn ClientHost, event: &ClientChatReceivedEvent<'_>) -> bool {
+    let (system, overlay) = (event.system, event.overlay);
     if overlay || !host.on(ID) {
         return false;
     }
     load_settings(host);
     follow_scope(host);
-    let line = host.text_string(message);
+    let line = host.text_string(event.message);
+    crate::public_economy::observe_receipt(host, event, &line);
+    crate::public_claim_observations::received(host, system, overlay, &line);
     crate::public_claims::observe(system, &line);
     if system {
         crate::public_trust::server(&line);
     }
     if !crate::TEST_PREVIEW { crate::public_claims_memory::observe(host, system, &line); }
-    let component = text_json(message);
+    let component = text_json(event.message);
+    let staff = staff_at_ingress(host, event, &line, &component);
     let whisper = !system
         && component["translate"]
             .as_str()
@@ -588,9 +650,13 @@ pub fn received(host: &dyn ClientHost, system: bool, overlay: bool, message: &Te
     state(|s| {
         s.friends = friends;
         let preferences = s.settings.preferences;
-        if preferences.hide_global
-            && model::line_hidden_by_global_off(preferences, &line, |name| s.important(name))
-        {
+        let hidden = match &staff {
+            Some(marked) => {
+                model::hidden_by_global_off(preferences, marked.kind(), s.important(marked.name()))
+            }
+            None => model::line_hidden_by_global_off(preferences, &line, |name| s.important(name)),
+        };
+        if hidden {
             return true;
         }
         let claims = crate::public_claims::deliver(system, &line);
@@ -614,7 +680,7 @@ pub fn received(host: &dyn ClientHost, system: bool, overlay: bool, message: &Te
             None
         };
         // The game's Chat option decides what the client shows; it hid nothing that reached here.
-        s.capture(&line, component, true);
+        s.record(&line, component, staff, false, true);
         false
     })
 }
@@ -712,6 +778,40 @@ pub fn text_json(text: &Text) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staff_label_is_cosmetic_for_global_and_friend_filters() {
+        let mut state = State::default();
+        let text = Text::translate(
+            "chat.type.text",
+            vec![Text::literal("[Mod] Alex"), Text::literal("test")],
+        );
+        let line = "<[Mod] Alex> test";
+        let component = text_json(&text);
+        state.record(
+            line,
+            None,
+            model::smp_staff_line(
+                line,
+                &component,
+                model::StaffOrigin::Player {
+                    chat_type: "minecraft:chat",
+                    roster_name: "Alex",
+                    typed_body: "test",
+                    unsigned_body: None,
+                },
+            ),
+            false,
+            true,
+        );
+        let entry = state.feed.entries.back().unwrap().clone();
+        assert_eq!(entry.name, "Alex");
+        assert_eq!(entry.staff, Some(model::Staff::Mod));
+        state.settings.preferences.hide_global = true;
+        assert!(!state.shows(&entry));
+        state.friends.push("alex".into());
+        assert!(state.shows(&entry));
+    }
 
     #[test]
     fn a_new_account_or_server_cannot_reuse_chat_or_reply_targets_before_its_first_tick() {

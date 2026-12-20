@@ -535,8 +535,9 @@ class ClientCommandUsageTests(unittest.TestCase):
 
     def test_every_shared_command_has_exactly_one_usage(self):
         shared = re.findall(r'"([a-z]+)"', self.SHARED.split("]")[0])
-        # Sunrise-only helper configuration is independent of the shared native commands.
-        self.assertEqual(sorted(u.split()[0] for u in self.usages()), sorted([*shared, "horizonhelpers", "horizonschematic"]))
+        # These commands are owned by public Sunrise adapters, not the shared native dispatcher.
+        self.assertEqual(sorted(u.split()[0] for u in self.usages()),
+                         sorted([*shared, "horizonhelpers", "horizonschematic", "horizonselection", "horizonmapart"]))
 
     def test_usages_follow_the_grammar_of_the_client_command_tree(self):
         for usage in self.usages():
@@ -552,7 +553,11 @@ class ClientCommandUsageTests(unittest.TestCase):
                  "party accept Name", "friend", "friend add Name", "wp", "wp add #ff0000 Home", "waypoint list",
                  "horizonmenu", "claimborders", "claimborders refresh",
                  "claimborders menu", "horizonhelpers", "horizonhelpers food add",
-                 "horizonhelpers inventory on", "horizonhelpers tools off"]
+                 "horizonhelpers inventory on", "horizonhelpers tools off",
+                 "horizonselection", "horizonselection corner1", "horizonselection corner2 -12 66 8",
+                 "horizonselection add 0 64 1", "horizonselection clear", "horizonselection status",
+                 "horizonselection save", "horizonselection save my_build", "horizonschematic verify",
+                 "horizonmapart", "horizonmapart folders", "horizonmapart generate photo.png", "horizonmapart cancel"]
         for line in lines:
             self.assertTrue(usage_accepts(usages[line.split()[0]], line), line)
 
