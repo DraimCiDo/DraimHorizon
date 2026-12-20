@@ -126,6 +126,28 @@ pub fn search_rect(panel: [f32; 4], size: [f32; 2]) -> Option<[f32; 4]> {
     }
     None
 }
+#[derive(Default)]
+pub struct SearchFocus {
+    pub focused: bool,
+    drawn: Option<[f32; 4]>,
+}
+
+impl SearchFocus {
+    pub fn draw(&mut self, rect: Option<[f32; 4]>) {
+        if rect.is_none() || self.drawn != rect {
+            self.focused = false;
+        }
+        self.drawn = rect;
+    }
+
+    pub fn current(&mut self, rect: Option<[f32; 4]>) -> Option<[f32; 4]> {
+        if self.drawn != rect {
+            self.draw(None);
+        }
+        self.drawn
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,6 +173,35 @@ mod tests {
         }
         assert!(!matches("iron", names));
         assert!(!matches("алмаз лопата", names));
+    }
+    #[test]
+    fn inventory_search_discards_geometry_thats_hidden_or_not_drawn_yet() {
+        let visible = search_rect([72., 37., 176., 166.], [320., 240.]);
+        let hidden = search_rect([40., 13., 176., 166.], [256., 192.]);
+        let resized = search_rect([84., 49., 176., 166.], [344., 264.]);
+        assert!(visible.is_some() && resized.is_some() && visible != resized);
+        assert!(hidden.is_none());
+
+        let mut focus = SearchFocus::default();
+        assert_eq!(focus.current(visible), None);
+        focus.draw(visible);
+        assert_eq!(focus.current(visible), visible);
+        focus.focused = true;
+        assert_eq!(focus.current(hidden), None);
+        assert!(!focus.focused);
+        assert_eq!(focus.current(visible), None);
+
+        focus.draw(visible);
+        focus.focused = true;
+        assert_eq!(focus.current(resized), None);
+        assert!(!focus.focused);
+        focus.draw(resized);
+        assert_eq!(focus.current(resized), resized);
+
+        focus.focused = true;
+        focus.draw(hidden);
+        assert!(!focus.focused);
+        assert_eq!(focus.current(hidden), None);
     }
     #[test]
     fn search_field_stays_outside_slots_and_inside_window() {

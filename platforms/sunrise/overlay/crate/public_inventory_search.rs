@@ -31,16 +31,14 @@ struct State {
     home: Option<(u128, u64)>,
     owner: Option<Owner>,
     text: input::TextInput,
-    focus: bool,
-    rect: Option<[f32; 4]>,
+    field: input::SearchFocus,
     pressed: BTreeSet<i32>,
 }
 
 impl State {
     fn observe(&mut self, next: Option<Owner>) {
         if self.owner != next {
-            self.focus = false;
-            self.rect = None;
+            self.field.draw(None);
             self.pressed.clear();
             self.owner = next;
         }
@@ -70,6 +68,12 @@ pub fn closing(screen: &ScreenView<'_>) {
     if screen.id == "inventory" { state(|s| s.observe(None)); }
 }
 pub fn reset() { state(|s| *s = State::default()); }
+
+fn current_rect(host: &dyn ClientHost, screen: &ScreenView<'_>) -> Option<[f32; 4]> {
+    let size = host.window_size()?;
+    let scale = host.gui_scale()?.max(1);
+    input::search_rect(screen.rect, size.map(|dimension| dimension.div_ceil(scale) as f32))
+}
 
 fn item_text(host: &dyn ClientHost, stack: &ItemStack) -> String {
     let id = stack.item().id(host).unwrap_or_default();
@@ -108,14 +112,12 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
         for [x, y] in &extra {
             for rect in borders(*x, *y) { ui.fill(rect, 0xe9000000 | ui.prefs.accent.color()); }
         }
-        let Some(rect) = input::search_rect(screen.rect, ui.canvas.size()) else {
-            state(|s| s.rect = None);
-            return;
-        };
-        let (value, focus, cursor) = state(|s| {
-            if s.owner == Some(owner) { s.rect = Some(rect); }
-            (s.text.value.clone(), s.focus, s.text.cursor)
-        });
+        let rect = input::search_rect(screen.rect, ui.canvas.size());
+        let Some((rect, value, focus, cursor)) = state(|s| {
+            if s.owner != Some(owner) { return None; }
+            s.field.draw(rect);
+            Some((rect?, s.text.value.clone(), s.field.focused, s.text.cursor))
+        }) else { return; };
         let accent = ui.prefs.accent.color();
         ui.rounded(rect, 3.0, if focus { 0xf0223043 } else { 0xe9182230 });
         ui.icon(style::Icon::Search, [rect[0]+5.0,rect[1]+4.0,9.0,9.0], accent);
@@ -142,15 +144,18 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
 
 pub fn pressed(host: &dyn ClientHost, screen: &ScreenView<'_>, button: i32) -> bool {
     let Some(owner) = activate(host, screen) else { return false; };
+    let current = current_rect(host, screen);
     state(|s| {
-        if s.owner == Some(owner) && let Some(rect) = s.rect.filter(|rect| style::contains(*rect, screen.mouse)) {
+        if s.owner == Some(owner)
+            && let Some(rect) = s.field.current(current).filter(|rect| style::contains(*rect, screen.mouse))
+        {
             s.pressed.insert(button);
             if button == 0 {
                 if !s.text.value.is_empty() && screen.mouse[0] >= rect[0] + rect[2] - 17.0 { s.text = input::TextInput::default(); }
-                s.focus = true;
+                s.field.focused = true;
             }
             true
-        } else { s.focus = false; false }
+        } else { s.field.focused = false; false }
     })
 }
 
@@ -159,9 +164,10 @@ pub fn released(host: &dyn ClientHost, screen: &ScreenView<'_>, button: i32) -> 
 }
 
 pub fn typed(host: &dyn ClientHost, screen: &ScreenView<'_>, c: char, modifiers: u32) -> bool {
-    if activate(host, screen).is_none() { return false; }
+    let Some(owner) = activate(host, screen) else { return false; };
+    let rect = current_rect(host, screen);
     state(|s| {
-        if !s.focus { return false; }
+        if s.owner != Some(owner) || s.field.current(rect).is_none() || !s.field.focused { return false; }
         if modifiers & 2 == 0 { s.text.insert(&c.to_string(), LIMIT); }
         true
     })
@@ -169,14 +175,16 @@ pub fn typed(host: &dyn ClientHost, screen: &ScreenView<'_>, c: char, modifiers:
 
 pub fn key(host: &dyn ClientHost, screen: &ScreenView<'_>, key: &str, modifiers: u32) -> bool {
     let Some(owner) = activate(host, screen) else { return false; };
+    let rect = current_rect(host, screen);
     let (handled, edit) = state(|s| {
+        if s.owner != Some(owner) || s.field.current(rect).is_none() { return (false,input::Edit::Ignored); }
         if key == "key.keyboard.f" && modifiers & 2 != 0 {
-            s.focus = true; s.text.anchor = Some(0); s.text.cursor = s.text.value.len();
+            s.field.focused = true; s.text.anchor = Some(0); s.text.cursor = s.text.value.len();
             return (true, input::Edit::Handled);
         }
-        if !s.focus { return (false,input::Edit::Ignored); }
+        if !s.field.focused { return (false,input::Edit::Ignored); }
         if matches!(key,"key.keyboard.escape"|"key.keyboard.enter") {
-            s.focus=false; return (true,input::Edit::Handled);
+            s.field.focused=false; return (true,input::Edit::Handled);
         }
         (true,s.text.key(key,modifiers & 2 != 0,modifiers & 1 != 0))
     });
@@ -184,7 +192,7 @@ pub fn key(host: &dyn ClientHost, screen: &ScreenView<'_>, key: &str, modifiers:
         input::Edit::Copy(text) => { let _ = host.set_clipboard_text(&text); }
         input::Edit::Paste => {
             if let Some(text) = host.clipboard_text() {
-                state(|s| if s.owner == Some(owner) && s.focus { s.text.insert(&text,LIMIT); });
+                state(|s| if s.owner == Some(owner) && s.field.focused { s.text.insert(&text,LIMIT); });
             }
         }
         _ => {}
@@ -234,11 +242,11 @@ mod tests {
         let first = owner(1, 2, 3);
         state.observe(Some(first));
         state.text.insert("diamond", LIMIT);
-        state.focus = true;
+        state.field.focused = true;
         state.pressed.insert(0);
         state.observe(Some(owner(1, 2, 4)));
         assert_eq!(state.text.value, "diamond");
-        assert!(!state.focus && state.pressed.is_empty());
+        assert!(!state.field.focused && state.pressed.is_empty());
         state.observe(Some(owner(9, 2, 4)));
         assert!(state.text.value.is_empty());
         state.text.insert("gold", LIMIT);
@@ -256,6 +264,6 @@ mod tests {
         assert_eq!(state.text.value.chars().count(),LIMIT);
         assert!(state.text.value.is_char_boundary(state.text.cursor));
         state.observe(None);
-        assert!(!state.focus && state.pressed.is_empty());
+        assert!(!state.field.focused && state.pressed.is_empty());
     }
 }

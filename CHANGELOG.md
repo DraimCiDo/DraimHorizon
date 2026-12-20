@@ -1,5 +1,9 @@
 # История версий
 
+## 1.4.3
+
+- Stop Inventory Search from intercepting keyboard and mouse input when its field is hidden or has not been redrawn after resizing. Keep the existing search query.
+
 ## 1.4.2
 
 - Show Horizon SMP nearby chat (`[Nearby] name: text`) as player messages with incoming translation, and translate only the text of a typed `/pc` message.
