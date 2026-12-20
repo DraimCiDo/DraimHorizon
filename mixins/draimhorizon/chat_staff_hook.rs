@@ -7,7 +7,7 @@ fn horizon_chat_staff(
     chat_type: Option<i32>,
     player: Option<&mod_api::PlayerChatInfo>,
     line: &horizon_client::text::Text,
-) {
+) -> bool {
     use crate::game::{claim_borders_chat_feed as model, claim_borders_chat_view as view};
 
     let marked = (|| {
@@ -54,4 +54,5 @@ fn horizon_chat_staff(
         Some((component, staff))
     })();
     view::observe_staff(game, marked);
+    accepted
 }
