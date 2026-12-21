@@ -19,6 +19,7 @@ struct Mod {
 impl Mod {
     fn connection_boundary(&self) {
         public_economy::reset_receipts();
+        public_share::reset();
         public_schematic_keys::reset();
         public_schematic_capture::reset();
         public_schematic_verify::reset();
@@ -57,6 +58,7 @@ impl Hooks for Mod {
         if changed {
             public_claims::leave();
             public_click::reset();
+            public_share::reset();
             seed_world::reset();
             pat::end_frame(); pat::publish_hand(None);
             public_teleport::reset();
@@ -71,6 +73,7 @@ impl Hooks for Mod {
         public_click::release(host);
         public_player_helpers::tick(host);
         public_schematic_keys::tick(host);
+        public_share::tick(host);
         public_schematic_ghost::tick(&*host);
         public_schematic_capture::tick(host);
         public_schematic_verify::tick(host);

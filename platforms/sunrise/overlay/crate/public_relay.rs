@@ -21,7 +21,6 @@ static UNPORTED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 fn family(body: &str) -> Option<&'static str> {
     [
         ("[DHO1] ", "claim observations"),
-        ("[DHS1] ", "schematic previews"),
         ("[DHF1] ", "found seed-map points"),
     ]
     .into_iter()
@@ -52,8 +51,12 @@ impl RelayHost for PublicSession<'_> {
         body: &str,
         tab: &[(u128, String)],
         single: bool,
-        _friend: bool,
+        friend: bool,
     ) -> bool {
+        if body.starts_with(crate::schematic_share::PREFIX) {
+            if !crate::TEST_PREVIEW && single && friend { crate::public_share::receive(&*self.0, peer, body); }
+            return true;
+        }
         if !crate::TEST_PREVIEW && body.starts_with("[DHC1] ") {
             crate::public_claims_memory::receive(&*self.0, peer, body, tab, single);
             return true;
@@ -75,6 +78,7 @@ impl RelayHost for PublicSession<'_> {
 
     fn network_connected(&mut self) {
         UNPORTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        crate::public_share::reset();
         crate::public_claims_memory::network_reset();
     }
 

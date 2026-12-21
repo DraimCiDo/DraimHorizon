@@ -112,7 +112,12 @@ pub(crate) fn reload_models() {
 }
 
 fn selected(host: &dyn ClientHost) -> Option<Key> {
-    host.playing().then(|| selection(host)).flatten()
+    if !host.playing() { return None }
+    let world = public_schematic_keys::current_world(host)?;
+    if let Some((placement, _)) = crate::public_share::preview(&world) {
+        return Some(Key { owner: world.owner, placement });
+    }
+    selection(host)
 }
 
 /// Command callbacks can run with the chat screen still open.
@@ -152,6 +157,16 @@ fn serialized(state: &schematic::BlockState) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!("{}[{props}]", state.name)
+}
+
+pub(crate) fn share_bytes(directory: &Path, file: &str) -> Option<Vec<u8>> {
+    if !litematic_name(file) { return None }
+    let dir = schematic_directory(directory).ok()??;
+    let path = dir.join(file);
+    if !fs::symlink_metadata(&path).ok()?.is_file() || path.canonicalize().ok()?.parent()? != dir { return None }
+    let bytes = bounded(File::open(path).ok()?, crate::schematic_share::MAX_FILE).ok()?;
+    let shape = schematic::decode(&unpack(bytes.clone()).ok()?).ok()?;
+    (shape.format == "litematic" && !shape.blocks.is_empty()).then_some(bytes)
 }
 
 fn read_shapes(directory: &Path, placement: &Placement) -> Result<Shape, Failure> {
@@ -461,11 +476,20 @@ pub(crate) fn tick(host: &dyn ClientHost) {
     });
     if let Some((id, key)) = start {
         let path = directory(host);
+        let shared = public_schematic_keys::current_world(host).and_then(|w| crate::public_share::preview(&w))
+            .filter(|(p, _)| p == &key.placement).map(|(_, bytes)| bytes);
         let (tx, rx) = mpsc::sync_channel(1);
         let spawn = std::thread::Builder::new()
             .name("sunrise-ghost-read".into())
             .spawn(move || {
-                let _ = tx.send((id, read_shapes(&path, &key.placement)));
+                let result = if let Some(bytes) = shared {
+                    unpack((*bytes).clone())
+                        .and_then(|plain| schematic::decode(&plain).map_err(|_| Failure::Invalid))
+                        .and_then(|shape| prepare_preview(shape, &key.placement, (LayerMode::All, 0)))
+                } else {
+                    read_shapes(&path, &key.placement)
+                };
+                let _ = tx.send((id, result));
             });
         update(|p| {
             if spawn.is_ok() {

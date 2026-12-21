@@ -1,0 +1,8 @@
+[module_override.schematic-share]
+to_crate = true
+reason = "Use the shared bounded friend preview protocol on the public client"
+
+[[rewrite]]
+pattern = 'super::claim_borders_map_history::hash'
+replace = 'crate::map_history::hash'
+files = ["schematic_share.rs"]

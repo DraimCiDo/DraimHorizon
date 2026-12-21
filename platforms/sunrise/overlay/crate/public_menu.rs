@@ -81,6 +81,7 @@ enum Action {
     EditWaypoint(BoundWaypoint),
     Ore(crate::experimental::Preferences),
     Map(MapChange),
+    Share(plans::World, crate::public_share::Action),
     SchematicTools(bool),
     SchematicFiles(plans::World),
     SchematicCreate(plans::World, String),
@@ -737,14 +738,17 @@ fn paint_schematics(
         }
     } else if m.schematic_tools {
         let action = |tool| Some(Action::SchematicTool(panel.world.clone(), tool));
-        vec![
+        let mut tools = vec![
             (l.text("Состояние проекции", "Preview status").into(), false, panel.selected.clone().and_then(|key| action(plans::Tool::Preview(key)))),
             (l.text("Сверить выбранную схему", "Verify selected schematic").into(), false, panel.selected.clone().and_then(|key| action(plans::Tool::Verify(key)))),
             (l.text("Первый угол здесь", "Set first corner here").into(), false, action(plans::Tool::FirstCorner)),
             (l.text("Второй угол здесь", "Set second corner here").into(), false, action(plans::Tool::SecondCorner)),
             (l.text("Сохранить выделение", "Save selection").into(), false, action(plans::Tool::Capture)),
             (l.text("Папки для картин", "Map Art folders").into(), false, action(plans::Tool::MapArtFolders)),
-        ]
+        ];
+        tools.extend(crate::public_share::rows(&panel.world, panel.selected.clone(), l).into_iter()
+            .map(|(text, action)| (text, false, Some(Action::Share(panel.world.clone(), action)))));
+        tools
     } else {
         let Some(placements) = panel.placements.as_ref() else {
             let message = if panel.world.placement_scope().is_some() {
@@ -1104,6 +1108,10 @@ pub fn pressed(host: &mut dyn ClientHost, screen: &ScreenView<'_>, button: i32) 
         Action::Page(step) => { menu(|m| if let Some(m) = m { m.page_by(step); }); Ok(()) }
         Action::Search => { menu(|m| if let Some(m) = m { m.search = true; }); Ok(()) }
         Action::Close => { reset(); host.mod_screen_close(ID); Ok(()) }
+        Action::Share(world, action) => {
+            if crate::public_share::act(host, &world, action) { Ok(()) }
+            else { Err(public_chat::settings(host).language.text("Проверьте друга и выбранную схему.", "Check the friend and selection.").into()) }
+        }
         Action::Prices(c, hud) => crate::public_commerce_preview::change(host, c, hud),
         Action::TeamDraft(expected, draft) => {
             if stamp(&*host).as_ref() != Some(&expected) || !public_chat::on_horizon(&*host) {
