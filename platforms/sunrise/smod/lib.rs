@@ -80,6 +80,7 @@ impl Hooks for Mod {
         public_outgoing::tick(host);
         public_translation_editor::tick(host);
         public_menu::tick(host);
+        public_commerce_preview::price_tick(host);
         public_economy::tick(&*host);
         public_hud::tick(host);
         public_map::tick(host);
@@ -96,6 +97,7 @@ impl Hooks for Mod {
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
         public_minimap::draw(host, event.draw);
         public_hud::draw(host, event.draw);
+        public_commerce_preview::price_hud(host, event.draw);
         public_schematic_panel::draw_hud(host, event.draw);
         public_teleport::draw(host, event.draw);
         public_server_ui::draw(host, event.draw);

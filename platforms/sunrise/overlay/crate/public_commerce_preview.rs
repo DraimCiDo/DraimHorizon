@@ -318,6 +318,7 @@ pub fn submitted(host: &dyn ClientHost, command: &str) {
 }
 
 pub fn reset() {
+    *market() = None;
     state(|s| *s = State::default());
 }
 
@@ -1231,8 +1232,7 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
         return;
     };
     let hover = item_hover(&boxes, screen.mouse, window.kind);
-    if !(window.kind == Kind::Auction || hover.is_some() || held.is_some())
-        || !top_slots(&kinds)
+    if !top_slots(&kinds)
         || !identified(host, &window)
     {
         state(|s| s.catalogue = None);
@@ -1240,6 +1240,8 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
     }
     if window.kind == Kind::Auction {
         draw_catalogue(host, screen, draw, &window, &boxes);
+    } else {
+        read_market(host, screen, &window);
     }
     let observed = hover.and_then(|slot| {
         let stack = window.menu.slot(host, slot).flatten()?;
@@ -1796,4 +1798,205 @@ mod tests {
             .is_none()
         );
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct Controls {
+    owner: Session,
+    pub hud: bool,
+    pub running: bool,
+}
+
+struct Market {
+    owner: Session,
+    book: economy::Book,
+    hud: bool,
+    queue: std::collections::VecDeque<String>,
+    due: Instant,
+    scan: Option<(MenuRef, i32, Instant)>,
+}
+
+fn market() -> std::sync::MutexGuard<'static, Option<Market>> {
+    static MARKET: Mutex<Option<Market>> = Mutex::new(None);
+    MARKET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Market {
+    fn new(owner: Session, hud: bool) -> Self {
+        Self { owner, book: economy::Book::default(), hud, queue: Default::default(), due: Instant::now(), scan: None }
+    }
+
+    fn now(&self) -> u64 { self.owner.started.elapsed().as_millis() as u64 + 1 }
+
+    fn controls(&self) -> Controls {
+        Controls { owner: self.owner.clone(), hud: self.hud, running: !self.queue.is_empty() }
+    }
+
+    fn next(&mut self, now: Instant) -> Option<String> {
+        if now < self.due { return None }
+        if now.duration_since(self.due) > Duration::from_secs(30) { self.queue.clear(); }
+        let item = self.queue.pop_front()?;
+        self.due = now + Duration::from_secs(3);
+        Some(format!("/worth {item}"))
+    }
+
+    fn line(&self, id: &str, language: crate::language::Language) -> Option<String> {
+        let q = self.book.quotes.get(id)?;
+        let age = self.now().saturating_sub(q.at) / 1000;
+        if age >= 600 || (q.buy.is_none() && q.sell.is_none()) { return None }
+        let price = |p: Option<economy::Coins>| p.map(economy::fmt).unwrap_or_else(|| "—".into());
+        let item = id.strip_prefix("minecraft:").unwrap_or(id).replace('_', " ");
+        Some(format!("{item} · {} / {} · {age}{}", price(q.buy), price(q.sell), language.text("с", "s")))
+    }
+}
+
+fn input_id(id: &str) -> Option<String> {
+    let name = id.strip_prefix("minecraft:")?;
+    (!name.is_empty() && name.len() <= 100 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')).then(|| name.to_owned())
+}
+
+fn inventory(host: &dyn ClientHost) -> Option<(MenuRef, usize)> {
+    let player = host.local_player()?;
+    let menu = player.container_menu(host)?;
+    let hand = player.selected_slot(host)?;
+    (hand < 9 && menu.kind(host) == Some(None) && menu.slot_count(host) == Some(46)).then_some((menu, hand + 36))
+}
+
+pub(crate) fn prices(host: &dyn ClientHost, l: crate::language::Language, rows: &mut Vec<String>) -> Option<Controls> {
+    let owner = session(host)?;
+    let prefs = public_economy::preferences();
+    if !prefs.flag("enabled") { return None }
+    let mut guard = market();
+    if guard.as_ref().is_none_or(|m| m.owner != owner) { *guard = Some(Market::new(owner, prefs.flag("hud"))); }
+    let m = guard.as_ref()?;
+    let mut entries: Vec<_> = m.book.quotes.iter().map(|(id, q)| (std::cmp::Reverse(q.at), id)).collect();
+    entries.sort_unstable();
+    rows.splice(0..0, entries.into_iter().filter_map(|(_, id)| m.line(id, l)).take(256));
+    Some(m.controls())
+}
+
+pub(crate) fn change(host: &dyn ClientHost, c: Controls, hud: bool) -> Result<(), String> {
+    let l = public_chat::settings(host).language;
+    let err = l.text("Цены недоступны.", "Prices unavailable.").to_owned();
+    if session(host).as_ref() != Some(&c.owner) || !public_economy::preferences().flag("enabled") { return Err(err) }
+    let mut queue = std::collections::VecDeque::new();
+    if !hud && !c.running {
+        let (menu, hand) = inventory(host).ok_or_else(|| err.clone())?;
+        for slot in std::iter::once(hand).chain(9..45) {
+            if let Some(stack) = menu.slot(host, slot).flatten()
+                && let Some(id) = stack.item().id(host).and_then(|id| input_id(&id))
+                && !queue.contains(&id)
+            {
+                queue.push_back(id);
+                if queue.len() == 8 { break }
+            }
+        }
+        if queue.is_empty() { return Err(l.text("Инвентарь пуст.", "Inventory is empty.").into()) }
+    }
+    let mut guard = market();
+    let Some(m) = guard.as_mut().filter(|m| m.owner == c.owner && c.hud == m.hud && c.running == !m.queue.is_empty()) else { return Err(err) };
+    if hud { m.hud = !m.hud } else {
+        m.queue = queue;
+        m.due = m.due.max(Instant::now());
+    }
+    Ok(())
+}
+
+pub(crate) fn price_tick(host: &mut dyn ClientHost) {
+    if market().is_none() { return }
+    let owner = session(host);
+    let enabled = public_economy::preferences().flag("enabled");
+    let ready = host.playing() && host.window_focused() && !host.is_paused() && !host.reload_overlay_visible()
+        && (host.observed_screen_id().is_none() || host.mod_screen() == Some(runtime::ID));
+    let command = {
+        let mut guard = market();
+        let Some(m) = guard.as_mut() else { return };
+        if !enabled || owner.as_ref() != Some(&m.owner) { *guard = None; return }
+        if !ready { return }
+        m.next(Instant::now())
+    };
+    if let Some(command) = command && host.send_chat(&command).is_err()
+        && let Some(m) = market().as_mut() { m.queue.clear(); }
+}
+
+pub(crate) fn system_price(host: &dyn ClientHost, line: &str) {
+    if line.len() > TEXT_LIMIT { return }
+    let text = runtime::strip_formatting(line);
+    if economy::quote_item(text.trim()).is_none() && economy::unsupported_item(text.trim()).is_none() { return }
+    let Some(owner) = session(host) else { return };
+    let prefs = public_economy::preferences();
+    if !prefs.flag("enabled") { return }
+    let mut guard = market();
+    if guard.as_ref().is_none_or(|m| m.owner != owner) { *guard = Some(Market::new(owner, prefs.flag("hud"))); }
+    if let Some(m) = guard.as_mut() {
+        let now = m.now();
+        m.book.server(&text, now);
+    }
+}
+
+fn read_market(host: &dyn ClientHost, screen: &ScreenView<'_>, window: &Container) {
+    let Some(rev) = window.menu.state_id(host) else { return };
+    let now = Instant::now();
+    if market().as_ref().is_some_and(|m| m.owner == window.session && m.scan.is_some_and(|(menu, r, at)|
+        menu == window.menu && r == rev && now.duration_since(at) < Duration::from_secs(2))) { return }
+    let mut quotes = Vec::new();
+    for slot in 0..GOODS {
+        if let Some(stack) = window.menu.slot(host, slot).flatten()
+            && let Some(id) = stack.item().id(host)
+            && input_id(&id).is_some()
+            && let Some(Preview { details: Details::Prices { buy, sell }, .. }) = preview(host, &stack, Kind::Market)
+        {
+            quotes.push((id, buy, sell));
+        }
+    }
+    if !catalogue_current(host, screen, window, rev) { return }
+    let hud = public_economy::preferences().flag("hud");
+    let mut guard = market();
+    if guard.as_ref().is_none_or(|m| m.owner != window.session) { *guard = Some(Market::new(window.session.clone(), hud)); }
+    if let Some(m) = guard.as_mut() {
+        m.scan = Some((window.menu, rev, now));
+        let at = m.now();
+        for (id, buy, sell) in quotes { m.book.observe(&id, buy, sell, at, "/market"); }
+    }
+}
+
+pub(crate) fn price_hud(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
+    use crate::{gui_canvas::{self, Canvas, HostMeasure}, ui_canvas::Ui};
+    if !market().as_ref().is_some_and(|m| m.hud) || !host.playing() || host.hud_mode() != mod_api::HudMode::AllVisible
+        || host.observed_screen_id().is_some() || host.reload_overlay_visible() { return }
+    let (Some(owner), Some((menu, hand))) = (session(host), inventory(host)) else { return };
+    let Some(id) = menu.slot(host, hand).flatten().and_then(|s| s.item().id(host)) else { return };
+    let prefs = public_chat::settings(host);
+    let Some(line) = market().as_ref().filter(|m| m.owner == owner).and_then(|m| m.line(&id, prefs.language)) else { return };
+    let measure = HostMeasure(host);
+    let _ = draw.draw_gui(&mut |canvas| {
+        let size = canvas.size();
+        if size[0] < 240.0 || size[1] < 160.0 { return Ok(()) }
+        let mut recording = Canvas::new(size);
+        let mut ui = Ui { canvas: &mut recording, measure: &measure, prefs: prefs.appearance };
+        let width = (ui.width(&line) + 12.).min(size[0] - 16.);
+        let x = (size[0] - width) / 2.;
+        ui.rounded([x, 26., width, 16.], 4., 0xd0000000 | style::SURFACE);
+        ui.text(&ui.clip(&line, width - 10.), [x+5., 30.], style::TEXT, 1.);
+        gui_canvas::replay(&recording.finish(), canvas);
+        Ok(())
+    });
+}
+
+#[test]
+fn price_requests_are_read_only_spaced_and_expire() {
+    for s in ["minecraft:", "mod:item", "minecraft:foo bar", "minecraft:foo/ah", "minecraft:foo\nstop"] { assert!(input_id(s).is_none()); }
+    let now = Instant::now();
+    let mut m = Market::new(Session { scope: "a".into(), started: now, epoch: 1 }, false);
+    m.queue = ["minecraft:stone", "minecraft:iron_ingot", "minecraft:glass"].into_iter().filter_map(input_id).collect();
+    let start = m.due;
+    assert_eq!(m.next(start).as_deref(), Some("/worth stone"));
+    assert!(m.next(start + Duration::from_secs(2)).is_none());
+    assert_eq!(m.next(start + Duration::from_secs(3)).as_deref(), Some("/worth iron_ingot"));
+    assert!(m.next(start + Duration::from_secs(38)).is_none());
+    assert!(m.queue.is_empty());
+    assert!(m.book.server("stone: 3.01 coins each, to buy or sell.", 1));
+    assert!(m.line("minecraft:stone", public_chat::state(|s| s.settings.language)).unwrap().contains("3.01 / 3.01"));
+    m.owner.started = now - Duration::from_secs(601);
+    assert!(m.line("minecraft:stone", public_chat::state(|s| s.settings.language)).is_none());
 }

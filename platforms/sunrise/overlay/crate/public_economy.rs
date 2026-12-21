@@ -220,6 +220,7 @@ pub fn observe_receipt(host: &dyn ClientHost, event: &ClientChatReceivedEvent<'_
         has_chat_type: event.chat_type.is_some(),
     };
     if origin.server_system() && let Some(session) = receipt_session(host) {
+        if !event.cancelled { crate::public_commerce_preview::system_price(host, line); }
         receipts(|book| book.observe(session, origin, line));
     }
 }

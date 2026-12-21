@@ -74,6 +74,7 @@ impl BoundWaypoint {
 #[derive(Clone)]
 enum Action {
     Tab(Tab), Page(isize), Search, Close, Friend(BoundAction), Relay(bool), Auto(bool),
+    Prices(crate::public_commerce_preview::Controls, bool),
     TeamDraft(Stamp, &'static str),
     Setting(&'static str, bool), Language(Language), Languages, Confirm(BoundAction), CancelConfirm,
     CreateWaypoint(Stamp, u64), DeleteWaypoint(BoundWaypoint), ConfirmWaypoint(BoundWaypoint),
@@ -119,6 +120,7 @@ struct Snapshot {
     ore_status: String,
     map: Option<MapSnapshot>,
     schematics: Option<plans::Snapshot>,
+    prices: Option<crate::public_commerce_preview::Controls>,
     receipts: Option<Vec<String>>,
 }
 
@@ -209,6 +211,12 @@ pub(crate) fn edit_waypoint_from_map(
 pub fn tick(host: &mut dyn ClientHost) {
     let clicked = host.mod_key_mapping(ID, "menu").ok()
         .and_then(|key| key.consume_click(host).ok()).unwrap_or(false);
+    if !crate::TEST_PREVIEW && host.mod_key_mapping(ID, "trades").ok()
+        .and_then(|key| key.consume_click(host).ok()).unwrap_or(false)
+        && host.on(ID) && host.playing() && host.observed_screen_id().is_none()
+    {
+        open_at(host, Tab::Trading);
+    }
     let requested = crate::mod_entry::take_menu_request(host);
     if host.on(ID) && (requested || (clicked && host.playing() && host.observed_screen_id().is_none())) {
         open_at(host, if requested { Tab::Settings } else { Tab::Friends });
@@ -260,7 +268,8 @@ fn snapshot(host: &dyn ClientHost, tab: Tab) -> Snapshot {
     let ore = crate::public_ore::settings();
     let ore_status = crate::public_ore::status(language);
     let schematics = (tab == Tab::Schematics).then(|| plans::snapshot(host)).flatten();
-    let receipts = (tab == Tab::Trading).then(|| crate::public_economy::recent_receipts(host)).flatten();
+    let mut receipts = (tab == Tab::Trading).then(|| crate::public_economy::recent_receipts(host)).flatten();
+    let prices = receipts.as_mut().and_then(|rows| crate::public_commerce_preview::prices(host, language, rows));
     let map = if tab == Tab::MapClaims {
         map_owner(host).map(|owner| {
             let prefs = crate::public_minimap::preferences(host);
@@ -332,7 +341,7 @@ fn snapshot(host: &dyn ClientHost, tab: Tab) -> Snapshot {
             own_code: if current { c.own_code.clone() } else { String::new() },
             connected: current && c.connected, auto: c.auto_relay, storage: current && c.party.is_some() && c.pins.is_some(),
             waypoints: current.then(|| c.waypoints.as_ref().map(|store| store.all(&c.scope).into_iter().cloned().collect())).flatten(),
-            settings, complete_roster, helpers, click, waypoint_epoch, ore, ore_status, map, schematics, receipts }
+            settings, complete_roster, helpers, click, waypoint_epoch, ore, ore_status, map, schematics, prices, receipts }
     })
 }
 
@@ -530,6 +539,13 @@ fn paint(m: &mut Menu, s: &Snapshot, ui: &mut Ui<'_>, mouse: [f32; 2]) {
     } else if m.tab == Tab::Schematics {
         paint_schematics(m, s.schematics.as_ref(), ui, mouse, l, [left, top, inner, footer]);
     } else if m.tab == Tab::Trading {
+        if let Some(c) = &s.prices {
+            let w = (inner - 4.0) * 0.5;
+            let label = if c.running { l.text("Остановить", "Stop") } else { l.text("Цены /worth ×8", "Check /worth ×8") };
+            button(ui, &mut m.hits, [left, top, w, 18.0], label, c.running, mouse, Some(Action::Prices(c.clone(), false)));
+            button(ui, &mut m.hits, [left+w+4.0, top, w, 18.0], &format!("HUD: {}", on_off(l, c.hud)), c.hud, mouse, Some(Action::Prices(c.clone(), true)));
+            top += 22.0;
+        }
         paint_receipts(m, s.receipts.as_deref(), ui, mouse, l, [left, top, inner, footer]);
     } else if m.tab == Tab::MapClaims {
         map_panel(m, s.map.as_ref(), ui, [left, top, inner, footer], l, mouse);
@@ -614,9 +630,9 @@ fn paint_receipts(
     rect: [f32; 4],
 ) {
     let [left, top, inner, footer] = rect;
-    let hint = l.text("Чеки за этот сеанс, без повторов.", "Receipts this session, without repeats.");
+    let hint = l.text("Покупка / продажа за шт. · Чеки", "Buy / sell per item · Receipts");
     let unavailable = l.text("Доступно на Horizon SMP.", "Available on Horizon SMP.");
-    let empty = l.text("Сервер ещё не прислал чеков о продаже.", "No sale receipts from the server yet.");
+    let empty = l.text("Откройте /market или запросите /worth.", "Open /market or request /worth.");
     let Some(rows) = receipts.filter(|rows| !rows.is_empty()) else {
         ui.text(&ui.clip(if receipts.is_some() { empty } else { unavailable }, inner),
             [left, top], style::MUTED, 1.0);
@@ -1088,6 +1104,7 @@ pub fn pressed(host: &mut dyn ClientHost, screen: &ScreenView<'_>, button: i32) 
         Action::Page(step) => { menu(|m| if let Some(m) = m { m.page_by(step); }); Ok(()) }
         Action::Search => { menu(|m| if let Some(m) = m { m.search = true; }); Ok(()) }
         Action::Close => { reset(); host.mod_screen_close(ID); Ok(()) }
+        Action::Prices(c, hud) => crate::public_commerce_preview::change(host, c, hud),
         Action::TeamDraft(expected, draft) => {
             if stamp(&*host).as_ref() != Some(&expected) || !public_chat::on_horizon(&*host) {
                 Err(public_chat::settings(&*host).language.text("Команды SMP недоступны.", "SMP commands are unavailable.").into())
@@ -1234,6 +1251,7 @@ mod tests {
                     map: Some(MapSnapshot { owner: MapOwner { account: 1, epoch: 1, dimension: "minecraft:overworld".into(), remote: Some(stamp.clone()) },
                         prefs: claim_map::Preferences::default(), enabled: false, visual: Some(visualization::Settings::default()) }),
                     schematics: (tab == Tab::Schematics).then(plans::sample),
+                    prices: None,
                     receipts: (tab == Tab::Trading).then(|| vec![
                         "Alex bought your 1 enchanted book for 800 coins (24 coins fee, 776 coins net).".into();
                         32
