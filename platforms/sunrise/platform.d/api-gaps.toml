@@ -1,7 +1,7 @@
 # Sunrise's public mod API has no equivalent for these rows, so the features stay Horizon-only.
 [injection.clickthrough-remote]
 drop = true
-reason = "no public interaction-key hook can cancel the use and swing; Sunrise build drops clickthrough"
+reason = "client_pick replaces the target before ordinary use"
 
 [injection.villager-trade-click]
 drop = true
@@ -9,4 +9,4 @@ reason = "no public merchant trade-select hook; Sunrise build drops the villager
 
 [injection.claim-actionbar-observation]
 drop = true
-reason = "SetActionBarText reaches titles.set_overlay with no public hook; Sunrise build drops action-bar claim observations"
+reason = "system chat overlays are handled publicly; standalone SetActionBarText has no equivalent"

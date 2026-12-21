@@ -37,6 +37,7 @@ struct Layout { owner: Owner, virtual_key: String, storage: Option<Area>, player
 
 #[derive(Clone, Copy)]
 enum Button {
+    Frames, Signs,
     Run(bool, model::Operation),
     Edit,
     Area,
@@ -145,6 +146,10 @@ fn settings_dir(host: &dyn ClientHost) -> PathBuf {
 fn live_owner(host: &dyn ClientHost) -> Option<Owner> {
     let player = host.local_player()?;
     Some(Owner { account: player.uuid(), epoch: player.entity().epoch().get(), menu: player.container_menu(host)? })
+}
+
+pub(crate) fn interactions() -> [bool; 2] {
+    state(|s| if s.loaded && s.writable { [s.preferences.frames, s.preferences.signs] } else { [false; 2] })
 }
 
 fn entity_menu(kind: &str) -> Option<&'static str> {
@@ -342,6 +347,8 @@ fn operate(host: &dyn ClientHost, s: &mut State, l: &Layout, action: Button, rig
             s.preferences.defaults = p.clone();
             s.preferences.defaults.ignored.clear();
         }
+        Button::Frames => s.preferences.frames = !s.preferences.frames,
+        Button::Signs => s.preferences.signs = !s.preferences.signs,
         Button::Virtual => {
             if !l.trusted { s.preferences.virtual_menus.insert(l.virtual_key.clone()); }
             else { s.preferences.virtual_menus.remove(&l.virtual_key); }
@@ -460,12 +467,14 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
                         (t("Сбросить область", "Reset area").into(), Button::Default, t("Вернуть стандартную раскладку выбранной области.", "Restore the default layout of the selected area.").into()),
                         (t("Сохранить как шаблон", "Save as template").into(), Button::SaveDefault, t("Настройки кнопок и порядка для новых контейнеров. Исключения не копируются.", "Button and order settings for new containers. Exclusions are not copied.").into()),
                         (if ru { format!("Это меню: {}", if l.trusted { "разрешено" } else { "защищено" }) } else { format!("This menu: {}", if l.trusted { "allowed" } else { "protected" }) }, Button::Virtual, t("Для виртуального меню сервера разрешай клики только если это хранилище. Магазины и обмены защищены.", "For a virtual server menu, allow clicks only if it is storage. Shops and trades are protected.").into()),
+                        (format!("{}: {}", t("Сквозь рамки", "Through frames"), on(s.preferences.frames)), Button::Frames, t("Shift для обычного действия.", "Hold Shift for ordinary use.").into()),
+                        (format!("{}: {}", t("Сквозь таблички", "Through signs"), on(s.preferences.signs)), Button::Signs, t("Shift для редактирования.", "Hold Shift to edit.").into()),
                         (t("Отменить изменения", "Undo changes").into(), Button::Undo, t("Вернуть все настройки на момент открытия редактора.", "Restore all settings to when the editor was opened.").into()),
                     ];
                     let rows: Vec<_> = rows.into_iter().filter(|(_, action, _)| match group {
                         0 => matches!(action, Button::Area | Button::Enabled | Button::Mode | Button::Columns | Button::Clear),
                         1 => matches!(action, Button::Area | Button::Visibility | Button::Offset(_, _) | Button::Default | Button::SaveDefault),
-                        _ => matches!(action, Button::Virtual | Button::Undo),
+                        _ => matches!(action, Button::Virtual | Button::Undo | Button::Frames | Button::Signs),
                     }).collect();
                     let pages = rows.len().div_ceil(panel.capacity).max(1);
                     shown_page = page.min(pages - 1);

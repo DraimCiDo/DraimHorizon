@@ -75,10 +75,13 @@ pub(crate) fn nearby(host: &dyn ClientHost, dimension: &str, prefs: model::Prefe
     let result = level.visit_entities_in(host, [x-96., y-48., z-96.], [x+96., y+48., z+96.], &mut |entity| {
         if remaining == 0 || dots.len() >= 128 { return ControlFlow::Break(()) }
         remaining -= 1;
-        if entity.is_alive(host) == Some(true) && entity.is_invisible(host) == Some(false)
-            && let Some(category) = entity.classification(host)
-            && let Some(id) = entity.kind(host).and_then(|kind| kind.id(host))
+        if entity.is_alive(host) == Some(true)
+            && let Some(kind) = entity.kind(host)
+            && let Some(category) = kind.category(host)
+            && let Some(id) = kind.id(host)
             && let Some(hostile) = mob_color(prefs, &id, category)
+            && let Some(nbt) = entity.client_nbt(host)
+            && matches!(nbt.get(&"Invisible".into()), None | Some(mod_api::Tag::Byte(0)))
             && let Some([mx, _, mz]) = entity.position(host)
             && mx.is_finite() && mz.is_finite()
         {

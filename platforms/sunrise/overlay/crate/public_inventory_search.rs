@@ -210,7 +210,7 @@ impl mod_api::ItemPart for Highlight {
         let Some(query) = query.filter(|query| !query.trim().is_empty()) else { return; };
         if !input::matches(&query,&item_text(host,event.stack)) { return; }
         let color = 0xe9000000 | crate::public_chat::settings(host).appearance.accent.color();
-        for rect in borders(event.x, event.y) { event.draw.fill(rect,color); }
+        for rect in borders(event.x, event.y) { let _ = event.draw.fill(rect,color); }
     }
 }
 

@@ -131,6 +131,7 @@ impl Hooks for Mod {
     }
 
     fn client_pick(&self, host: &mut dyn ClientHost, event: &mut mod_api::ClientPickEvent<'_>) {
+        public_clickthrough::pick(host, event);
         public_player_helpers::pick(host, event);
     }
 

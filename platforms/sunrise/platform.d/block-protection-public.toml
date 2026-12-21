@@ -12,3 +12,7 @@ files = ["clickthrough_view.rs"]
 pattern = '''(?s)    crate::game::remote::claim_borders_clickthrough_view::protect_vines\(\n.*?\n    \);\n'''
 replace = ''
 files = ["clickthrough_hook.rs"]
+
+[module_override.clickthrough-ray-model]
+to_crate = true
+reason = "Use validated client pick replacements for attached decorations"
