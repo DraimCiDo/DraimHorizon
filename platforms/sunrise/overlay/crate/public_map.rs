@@ -1003,6 +1003,7 @@ fn paint(
             }
             let _ = ui.canvas.pop();
         }
+        seed_layer(ui, snapshot, language, mouse);
         paint_last_death(ui, rect, snapshot, language);
         pins(ui, rect, visible_pins, mouse);
         if snapshot.dimension == snapshot.live_dimension
@@ -1087,6 +1088,42 @@ fn paint(
     }
 }
 
+fn seed_layer(ui: &mut Ui<'_>, v: &Snapshot, l: Language, mouse: [f32;2]) {
+    let c = crate::public_seed::choice(&v.scope);
+    if c.seed.is_none() { return }
+    let rect = v.pin_view.rect;
+    let points = crate::public_seed::points(&c, &v.dimension, v.center, v.bpp, v.aspect);
+    clip_map(ui, rect);
+    let mut label = format!("{} · {}", l.text("Кандидаты", "Candidates"), crate::public_seed::label(&c, &v.dimension, l));
+    if points.is_empty() { label = l.text("Приблизьте карту", "Zoom in").into(); }
+    for p in points {
+        let Some([x,y]) = project(rect, v.center, v.bpp, v.aspect, p.at) else { continue };
+        ui.icon(style::Icon::Pin, [x-5., y-5., 10., 10.], if p.found { 0x6acfa3 } else { 0xffc859 });
+        if (x-mouse[0]).abs() <= 5. && (y-mouse[1]).abs() <= 5. {
+            label = format!("{} · {} {} · {}", label, p.at[0], p.at[1], p.by);
+        }
+    }
+    let label = ui.clip(&label, rect[2]-16.);
+    ui.fill([rect[0]+4.,rect[1]+4.,ui.width(&label)+8.,14.],0xdf101622);
+    ui.text(&label,[rect[0]+8.,rect[1]+7.],0xffc859,1.);
+    let _ = ui.canvas.pop();
+}
+
+fn mark_candidate(rect: [f32;4], mouse: [f32;2]) {
+    if !style::contains(rect, mouse) { return }
+    let Some((scope, dimension, center, bpp, aspect)) = state(|s| {
+        let v = s.viewer.as_ref()?;
+        let aspect = f64::from(v.map_aspect);
+        if !accepted_matches(v, s.texture, &desired_query(v, v.map_aspect)) { return None }
+        Some((v.scope.clone(),v.dimension.clone(),v.center,v.bpp,aspect))
+    }) else { return };
+    let c = crate::public_seed::choice(&scope);
+    let mut hits = crate::public_seed::points(&c,&dimension,center,bpp,aspect).into_iter().filter(|p| {
+        project(rect,center,bpp,aspect,p.at).is_some_and(|[x,y]| (x-mouse[0]).abs() <= 5. && (y-mouse[1]).abs() <= 5.)
+    });
+    if let Some(p) = hits.next() && hits.next().is_none() { crate::public_seed::toggle(&c,p.poi); }
+}
+
 fn edit_pin(host: &mut dyn ClientHost, screen: &ScreenView<'_>, rect: [f32; 4]) {
     if screen.rect[2] < 240.0 || screen.rect[3] < 200.0 {
         return;
@@ -1120,6 +1157,7 @@ pub fn pressed(host: &mut dyn ClientHost, screen: &ScreenView<'_>, button: i32) 
     }
     let size = [screen.rect[2], screen.rect[3]];
     let rect = map_rect(size);
+    if button == 2 { mark_candidate(rect, screen.mouse); return true }
     if button == 1 {
         edit_pin(host, screen, rect);
         return true;

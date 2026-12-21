@@ -1,0 +1,27 @@
+[module_override.seed-map]
+to_crate = true
+reason = "Use the shared structure catalog on explored terrain"
+
+[module_override.seed-poi]
+to_crate = true
+reason = "Use the checked found point protocol with pinned friends"
+
+[[rewrite]]
+pattern = 'claim_borders_relay_client::translation::Language'
+replace = 'crate::language::Language'
+files = ["seed_map.rs"]
+
+[[rewrite]]
+pattern = '(?:super::){1,2}claim_borders_map::'
+replace = 'crate::claim_map::'
+files = ["seed_map.rs", "seed_poi.rs"]
+
+[[rewrite]]
+pattern = 'super::\{claim_borders_map_history::hash, claim_borders_seed_map as catalog\}'
+replace = 'crate::{map_history::hash, seed_map as catalog}'
+files = ["seed_poi.rs"]
+
+[[rewrite]]
+pattern = 'fn empty\(scope:'
+replace = 'pub(crate) fn empty(scope:'
+files = ["seed_poi.rs"]

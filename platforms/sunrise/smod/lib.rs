@@ -59,7 +59,7 @@ impl Hooks for Mod {
             public_claims::leave();
             public_click::reset();
             public_share::reset();
-            seed_world::reset();
+            seed_world::reset(); public_seed::reset();
             pat::end_frame(); pat::publish_hand(None);
             public_teleport::reset();
         }
@@ -472,7 +472,7 @@ impl Hooks for Mod {
         public_schematic_verify::reset();
         public_map_art::reset();
         public_player_helpers::cancel(host);
-        seed_world::reset();
+        seed_world::reset(); public_seed::reset();
         public_click::reset();
         frame_bridge::reset();
         suggest::reset();

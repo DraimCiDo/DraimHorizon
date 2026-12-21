@@ -21,7 +21,6 @@ static UNPORTED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 fn family(body: &str) -> Option<&'static str> {
     [
         ("[DHO1] ", "claim observations"),
-        ("[DHF1] ", "found seed-map points"),
     ]
     .into_iter()
     .find(|(prefix, _)| body.starts_with(prefix))
@@ -53,6 +52,13 @@ impl RelayHost for PublicSession<'_> {
         single: bool,
         friend: bool,
     ) -> bool {
+        if body.starts_with(crate::seed_poi::PREFIX) {
+            if !crate::TEST_PREVIEW && single && friend && crate::public_share::trusted(peer) {
+                let scope = crate::client_state::state(|c| c.scope.clone());
+                crate::public_seed::receive(&scope, peer, body);
+            }
+            return true;
+        }
         if body.starts_with(crate::schematic_share::PREFIX) {
             if !crate::TEST_PREVIEW && single && friend { crate::public_share::receive(&*self.0, peer, body); }
             return true;

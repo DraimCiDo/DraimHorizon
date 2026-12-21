@@ -65,7 +65,7 @@ pub(crate) fn reset() {
     state(|s| *s = State::default());
 }
 
-fn trusted(peer: &Peer) -> bool {
+pub(crate) fn trusted(peer: &Peer) -> bool {
     client_state::state(|c| {
         c.connected
             && c.pins.as_ref().and_then(|p| p.get(&c.scope, peer.uuid)) == Some(peer.code.as_str())
@@ -250,11 +250,13 @@ pub(crate) fn tick(host: &mut dyn ClientHost) {
         reset();
         return;
     };
-    let peers = relay_dispatch::feature_peers(&mut PublicSession(host))
+    let peers: Vec<Peer> = relay_dispatch::feature_peers(&mut PublicSession(host))
         .into_iter()
         .filter(trusted)
         .take(32)
         .collect();
+    let scope = client_state::state(|c| c.scope.clone());
+    crate::public_seed::send(&scope, &peers);
     let selected = ghost::selection(host);
     let frame = state(|s| {
         s.bind(world, peers);

@@ -22,10 +22,10 @@ struct Stamp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tab { Friends, Requests, Find, Network, Chat, Helpers, Waypoints, MapClaims, Settings, Experiments, Teams, Schematics, Trading }
+enum Tab { Friends, Requests, Find, Network, Chat, Helpers, Waypoints, MapClaims, Settings, Experiments, Teams, Schematics, Trading, Seed }
 
 impl Tab {
-    const ALL: [Self; 12] = [Self::Friends, Self::Requests, Self::Find, Self::Network, Self::Chat, Self::Helpers, Self::Waypoints, Self::MapClaims, Self::Experiments, Self::Teams, Self::Schematics, Self::Trading];
+    const ALL: [Self; 13] = [Self::Friends, Self::Requests, Self::Find, Self::Network, Self::Chat, Self::Helpers, Self::Waypoints, Self::MapClaims, Self::Experiments, Self::Teams, Self::Schematics, Self::Trading, Self::Seed];
     fn label(self, l: Language) -> &'static str {
         match self {
             Self::Friends => l.text("Друзья", "Friends"),
@@ -40,6 +40,7 @@ impl Tab {
             Self::Experiments => l.text("Эксперименты", "Experiments"),
             Self::Teams => l.text("Команды SMP", "SMP Teams"),
             Self::Schematics => l.text("Схемы", "Schematics"),
+            Self::Seed => l.text("Сид", "Seed"),
             Self::Trading => l.text("Торги", "Trading"),
         }
     }
@@ -74,6 +75,7 @@ impl BoundWaypoint {
 #[derive(Clone)]
 enum Action {
     Tab(Tab), Page(isize), Search, Close, Friend(BoundAction), Relay(bool), Auto(bool),
+    Seed(crate::public_seed::Choice, u8, String),
     Prices(crate::public_commerce_preview::Controls, bool),
     TeamDraft(Stamp, &'static str),
     Setting(&'static str, bool), Language(Language), Languages, Confirm(BoundAction), CancelConfirm,
@@ -121,6 +123,7 @@ struct Snapshot {
     ore_status: String,
     map: Option<MapSnapshot>,
     schematics: Option<plans::Snapshot>,
+    seed: Option<(crate::public_seed::Choice, String)>,
     prices: Option<crate::public_commerce_preview::Controls>,
     receipts: Option<Vec<String>>,
 }
@@ -270,6 +273,11 @@ fn snapshot(host: &dyn ClientHost, tab: Tab) -> Snapshot {
     let ore_status = crate::public_ore::status(language);
     let schematics = (tab == Tab::Schematics).then(|| plans::snapshot(host)).flatten();
     let mut receipts = (tab == Tab::Trading).then(|| crate::public_economy::recent_receipts(host)).flatten();
+    let seed = (tab == Tab::Seed && !crate::TEST_PREVIEW).then(|| {
+        let scope = client_state::state(|c| c.scope.clone());
+        let dim = host.local_player()?.dimension(host)?.to_string();
+        (!scope.is_empty()).then(|| (crate::public_seed::choice(&scope), dim))
+    }).flatten();
     let prices = receipts.as_mut().and_then(|rows| crate::public_commerce_preview::prices(host, language, rows));
     let map = if tab == Tab::MapClaims {
         map_owner(host).map(|owner| {
@@ -342,7 +350,7 @@ fn snapshot(host: &dyn ClientHost, tab: Tab) -> Snapshot {
             own_code: if current { c.own_code.clone() } else { String::new() },
             connected: current && c.connected, auto: c.auto_relay, storage: current && c.party.is_some() && c.pins.is_some(),
             waypoints: current.then(|| c.waypoints.as_ref().map(|store| store.all(&c.scope).into_iter().cloned().collect())).flatten(),
-            settings, complete_roster, helpers, click, waypoint_epoch, ore, ore_status, map, schematics, prices, receipts }
+            settings, complete_roster, helpers, click, waypoint_epoch, ore, ore_status, map, schematics, seed, prices, receipts }
     })
 }
 
@@ -398,11 +406,11 @@ fn paint(m: &mut Menu, s: &Snapshot, ui: &mut Ui<'_>, mouse: [f32; 2]) {
     let gear = [x + w - 88.0, 12.0, 20.0, 16.0];
     button(ui, &mut m.hits, gear, "", m.tab == Tab::Settings, mouse, Some(Action::Tab(Tab::Settings)));
     ui.icon(style::Icon::Settings, [gear[0] + 4.0, 14.0, 12.0, 12.0], accent);
-    let tab_count = Tab::ALL.len() - usize::from(crate::TEST_PREVIEW);
+    let tab_count = Tab::ALL.len() - 2 * usize::from(crate::TEST_PREVIEW);
     let (left, inner, mut top) = if w >= 424.0 && height >= 252.0 {
         ui.rounded([x + 6.0, 34.0, 128.0, height - 48.0], 5.0, 0xff000000 | style::SURFACE);
         use style::Icon;
-        let icons = [Icon::People, Icon::Clock, Icon::Search, Icon::Signal, Icon::Chat, Icon::Shield, Icon::Pin, Icon::Map, Icon::Gauge, Icon::People, Icon::FileBox, Icon::Coins];
+        let icons = [Icon::People, Icon::Clock, Icon::Search, Icon::Signal, Icon::Chat, Icon::Shield, Icon::Pin, Icon::Map, Icon::Gauge, Icon::People, Icon::FileBox, Icon::Coins, Icon::Map];
         let step = ((height - 55.0) / tab_count as f32).min(24.0);
         for (i, (tab, icon)) in Tab::ALL.into_iter().take(tab_count).zip(icons).enumerate() {
             let y = 40.0 + i as f32 * step;
@@ -539,6 +547,24 @@ fn paint(m: &mut Menu, s: &Snapshot, ui: &mut Ui<'_>, mouse: [f32; 2]) {
         button(ui, &mut m.hits, [left, top + 48.0, inner, 20.0], &format!("{}: {}", l.text("Автоподключение", "Auto-connect"), on_off(l, s.auto)), s.auto, mouse, Some(Action::Auto(!s.auto)));
     } else if m.tab == Tab::Schematics {
         paint_schematics(m, s.schematics.as_ref(), ui, mouse, l, [left, top, inner, footer]);
+    } else if m.tab == Tab::Seed {
+        let Some((c, dim)) = &s.seed else {
+            ui.text(l.text("Войдите в мир.", "Join a world."), [left, top], style::MUTED, 1.);
+            return;
+        };
+        let input = format!("{}: {}{}", l.text("Сид", "Seed"), m.query, if m.search { "_" } else { "" });
+        button(ui, &mut m.hits, [left, top, inner-68., 18.], &ui.clip(&input, inner-76.), m.search, mouse, Some(Action::Search));
+        let apply = if m.query.is_empty() { l.text("Сброс", "Clear") } else { l.text("Задать", "Apply") };
+        button(ui, &mut m.hits, [left+inner-64., top, 64., 18.], apply, false, mouse, Some(Action::Seed(c.clone(), 0, m.query.clone())));
+        if c.seed.is_some() {
+            let name = format!("{}: {}", l.text("Кандидаты", "Candidates"), crate::public_seed::label(c, dim, l));
+            button(ui, &mut m.hits, [left, top+21., inner, 18.], &ui.clip(&name, inner-8.), false, mouse, Some(Action::Seed(c.clone(), 1, String::new())));
+            let label = format!("{}: {}", l.text("Делиться сидом и точками", "Share seed and POIs"), on_off(l, c.sharing));
+            button(ui, &mut m.hits, [left, top+42., inner, 18.], &label, c.sharing, mouse, Some(Action::Seed(c.clone(), 2, String::new())));
+            ui.text(&ui.clip(l.text("M · СКМ — отметить находку", "M · Middle click to mark found"), inner), [left, top+64.], style::MUTED, 1.);
+        } else {
+            ui.text(&ui.clip(l.text("Только для текущего сеанса.", "Current session only."), inner), [left, top+24.], style::MUTED, 1.);
+        }
     } else if m.tab == Tab::Trading {
         if let Some(c) = &s.prices {
             let w = (inner - 4.0) * 0.5;
@@ -1112,6 +1138,14 @@ pub fn pressed(host: &mut dyn ClientHost, screen: &ScreenView<'_>, button: i32) 
             if crate::public_share::act(host, &world, action) { Ok(()) }
             else { Err(public_chat::settings(host).language.text("Проверьте друга и выбранную схему.", "Check the friend and selection.").into()) }
         }
+        Action::Seed(c, action, value) => {
+            if client_state::state(|s| s.scope == c.scope) && crate::public_seed::apply(&c, &value, action) {
+                menu(|m| if let Some(m) = m { m.search = false; m.query.clear(); });
+                Ok(())
+            } else {
+                Err(public_chat::settings(host).language.text("Проверьте мир и целочисленный сид.", "Check the world and numeric seed.").into())
+            }
+        }
         Action::Prices(c, hud) => crate::public_commerce_preview::change(host, c, hud),
         Action::TeamDraft(expected, draft) => {
             if stamp(&*host).as_ref() != Some(&expected) || !public_chat::on_horizon(&*host) {
@@ -1175,7 +1209,7 @@ pub fn typed(host: &dyn ClientHost, screen: &ScreenView<'_>, c: char, modifiers:
     if !active(host, screen) { return false; }
     menu(|m| if let Some(m) = m {
         if let Some(d) = &mut m.draft { if modifiers & 2 == 0 && !c.is_control() { d.insert(&c.to_string()); } return; }
-        if m.confirm.is_none() && m.waypoint_confirm.is_none() && matches!(m.tab, Tab::Find | Tab::Waypoints) && m.search && modifiers & 2 == 0 && !c.is_control() && m.query.chars().count() < 48 {
+        if m.confirm.is_none() && m.waypoint_confirm.is_none() && matches!(m.tab, Tab::Find | Tab::Waypoints | Tab::Seed) && (m.tab != Tab::Seed || (c.is_ascii_digit() || c == '-') && m.query.len() < 20) && m.search && modifiers & 2 == 0 && !c.is_control() && m.query.chars().count() < 48 {
             m.query.push(c); m.page = 0; m.hits.clear();
         }
     });
@@ -1259,7 +1293,7 @@ mod tests {
                     map: Some(MapSnapshot { owner: MapOwner { account: 1, epoch: 1, dimension: "minecraft:overworld".into(), remote: Some(stamp.clone()) },
                         prefs: claim_map::Preferences::default(), enabled: false, visual: Some(visualization::Settings::default()) }),
                     schematics: (tab == Tab::Schematics).then(plans::sample),
-                    prices: None,
+                    seed: None, prices: None,
                     receipts: (tab == Tab::Trading).then(|| vec![
                         "Alex bought your 1 enchanted book for 800 coins (24 coins fee, 776 coins net).".into();
                         32
