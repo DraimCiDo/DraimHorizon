@@ -153,6 +153,7 @@ impl Hooks for Mod {
     }
 
     fn client_packet(&self, host: &mut dyn ClientHost, event: &mut mod_api::ClientPacketEvent<'_>) {
+        public_messages::packet(host, event.packet.id.as_str());
         public_server_ui::packet(&*host, event.packet.id.as_str());
         public_commerce_preview::packet(&*host, event.packet.id.as_str());
     }
@@ -210,6 +211,7 @@ impl Hooks for Mod {
         public_menu::closing(event.screen);
         public_inventory_search::closing(event.screen);
         public_inventory_sort::closing(event.screen);
+        public_merchant::stop();
         public_commerce_preview::closing(event.screen);
     }
     fn screen_mouse_scrolled_pre(
@@ -238,6 +240,7 @@ impl Hooks for Mod {
         host: &mut dyn ClientHost,
         event: &mut ScreenMouseButtonPressedPreEvent<'_>,
     ) -> mod_api::Flow {
+        public_merchant::stop();
         if public_map::pressed(host, event.screen, event.button) { return mod_api::Flow::Cancel; }
         if public_inventory_search::pressed(&*host, event.screen, event.button) { return mod_api::Flow::Cancel; }
         if public_inventory_sort::pressed(&*host, event.screen, event.button, event.modifiers) { return mod_api::Flow::Cancel; }
@@ -281,6 +284,7 @@ impl Hooks for Mod {
         host: &mut dyn ClientHost,
         event: &mut mod_api::ScreenMouseButtonPressedPostEvent<'_>,
     ) {
+        public_merchant::pressed(host, event.screen, event.button, event.modifiers, event.double_click, event.was_click_handled);
         public_commerce_preview::page_post(&*host, event.screen, event.was_click_handled);
     }
 

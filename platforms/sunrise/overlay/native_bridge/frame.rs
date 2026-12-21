@@ -38,6 +38,25 @@ pub fn frame(game: &mut crate::game::ClientGame<'_>) {
         })
     });
     bridge::publish(sample);
+    let count = game.client.remote.as_ref().map_or(0, |r| r.chat_received as u64);
+    let added = mod_draimhorizon::public_messages::fresh(actual.as_ref(), count);
+    if added > 0 {
+        let chat = &game.client.chat_ui.chat;
+        let components = chat.recent_components(added);
+        let lines = chat.recent_lines(added);
+        for (component, line) in components.iter().zip(lines.iter()).rev() {
+            mod_draimhorizon::public_messages::capture(&component.to_string(), line);
+        }
+    }
+    if mod_draimhorizon::public_messages::pending(actual.as_ref())
+        && game.client.titles.overlay_time >= 55
+        && let Some(message) = game.client.titles.overlay.as_ref()
+    {
+        mod_draimhorizon::public_messages::overlay(game, &message.plain());
+    }
+    let trade = game.common.station.as_ref().and_then(|s| s.merchant.as_ref())
+        .map(|m| (m.scroll, m.focused, m.session.selection_hint));
+    mod_draimhorizon::public_merchant::frame(game, trade);
     if let Some(owner) = actual.as_ref().filter(|owner| bridge::roster_due(owner)) {
         let rows = game.client.remote.as_ref().and_then(|remote| {
             if remote.listed.len() > bridge::ROSTER_LIMIT { return None; }

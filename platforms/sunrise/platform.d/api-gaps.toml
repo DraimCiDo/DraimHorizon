@@ -1,12 +1,11 @@
-# Sunrise's public mod API has no equivalent for these rows, so the features stay Horizon-only.
 [injection.clickthrough-remote]
 drop = true
 reason = "client_pick replaces the target before ordinary use"
 
 [injection.villager-trade-click]
 drop = true
-reason = "no public merchant trade-select hook; Sunrise build drops the villager trade click"
+reason = "post-click and frame events verify merchant selection before quick move"
 
 [injection.claim-actionbar-observation]
 drop = true
-reason = "system chat overlays are handled publicly; standalone SetActionBarText has no equivalent"
+reason = "system chat overlays and packet-bound frame reads cover action bars"
