@@ -6,7 +6,7 @@
 //! chunk snapshots by the live minimap are persisted through the shared `map_history` store and
 //! composed off the game thread by the shared `map_worker` worker at the native
 //! `claim_borders/maps` root and DHMAP02 format. The viewer can open the shared waypoint editor;
-//! it does not generate seed terrain, add a mob/death layer or change the map format.
+//! it does not generate seed terrain, change the map format.
 use crate::{
     claim_map as model, client_state, language::Language, map_history as history, map_worker,
     public_chat, public_chat_view, public_claim_borders, public_claim_observations,
@@ -694,13 +694,17 @@ pub fn draw(host: &dyn ClientHost, screen: &ScreenView<'_>, draw: &mut dyn DrawC
                 upload_failed,
                 last_death: death.as_ref().and_then(|death| last_death_point(death, &v.dimension)),
                 label_death: v.prefs.labels,
+                dots: Vec::new(),
                 claim_prefs: v.prefs,
             }
         })
     });
-    let Some(snapshot) = snapshot else {
+    let Some(mut snapshot) = snapshot else {
         return false;
     };
+    if snapshot.shown && snapshot.dimension == snapshot.live_dimension {
+        snapshot.dots = crate::public_minimap::nearby(host, &snapshot.dimension, snapshot.claim_prefs);
+    }
     let pins = if snapshot.shown {
         visible_pins(&snapshot.scope, &snapshot.pin_view, snapshot.aspect)
     } else {
@@ -752,6 +756,7 @@ struct Snapshot {
     upload_failed: bool,
     last_death: Option<[f64; 2]>,
     label_death: bool,
+    dots: Vec<crate::public_minimap::Dot>,
     claim_prefs: model::Preferences,
 }
 
@@ -988,6 +993,15 @@ fn paint(
         );
         for claim in observed_claims {
             ui.fill(claim.rect, claim.color);
+        }
+        if !snapshot.dots.is_empty() {
+            clip_map(ui, rect);
+            for dot in &snapshot.dots {
+                if let Some(at) = project(rect, snapshot.center, snapshot.bpp, snapshot.aspect, dot.point) {
+                    crate::public_minimap::paint_dot(ui, at, dot.hostile);
+                }
+            }
+            let _ = ui.canvas.pop();
         }
         paint_last_death(ui, rect, snapshot, language);
         pins(ui, rect, visible_pins, mouse);
@@ -1406,6 +1420,7 @@ mod tests {
             upload_failed: false,
             last_death: Some([9.5, 3.5]),
             label_death: false,
+            dots: Vec::new(),
             claim_prefs: viewer.prefs,
         };
 

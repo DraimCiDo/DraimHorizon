@@ -8,7 +8,7 @@ pub const ID: &str = "draimhorizon";
 /// The mod's launcher data directory.
 pub const SETTINGS_ID: &str = ID;
 pub const NAME: &str = "DraimHorizon";
-pub const VERSION: &str = "1.12.0";
+pub const VERSION: &str = "1.13.0";
 pub const DESCRIPTION: &str = "M: друзья, карта, чат. B: торги. J: карта, X: метка. /horizonmenu";
 pub fn description_in(language: Language) -> &'static str {
     language.text(

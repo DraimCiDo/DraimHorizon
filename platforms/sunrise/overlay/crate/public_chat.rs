@@ -627,6 +627,11 @@ fn staff_at_ingress(
 /// "global chat off" hides. Everything else is recorded and left to the game.
 pub fn received(host: &dyn ClientHost, event: &ClientChatReceivedEvent<'_>) -> bool {
     let (system, overlay) = (event.system, event.overlay);
+    if overlay && system && !event.cancelled && event.sender == 0 && event.player_message.is_none()
+        && !crate::TEST_PREVIEW && host.on(ID)
+    {
+        crate::public_claim_observations::action_bar(host, &host.text_string(event.message));
+    }
     if overlay || !host.on(ID) {
         return false;
     }

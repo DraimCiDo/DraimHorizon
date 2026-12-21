@@ -40,11 +40,26 @@ pub(crate) fn session(host: &dyn ClientHost) -> Option<Session> {
 #[derive(Default)]
 struct State {
     session: Option<Session>,
+    breaks: model::BreakEvidence,
     pending: VecDeque<(i32, i32, Instant)>,
     book: model::Observations,
 }
 
 impl State {
+    fn attack(&mut self, current: Session, pos: [i32; 3], now: u64) {
+        if self.session.as_ref() != Some(&current) {
+            *self = Self { session: Some(current.clone()), ..Self::default() };
+        }
+        self.breaks.attempt(&current.dimension, pos, now);
+    }
+
+    fn denial(&mut self, current: &Session, text: &str, reporter: String, now: u64) -> bool {
+        if self.session.as_ref() != Some(current) { return false }
+        let Some((claim, owner)) = self.breaks.denial(&current.dimension, text, now) else { return false };
+        let at = self.book.revision.saturating_add(1);
+        self.book.merge(model::Record { claim, owner: Some(owner), at, reporter }, at).unwrap_or(false)
+    }
+
     fn prune(&mut self, now: Instant) {
         self.pending
             .retain(|(_, _, at)| now.saturating_duration_since(*at) < WINDOW);
@@ -216,6 +231,28 @@ fn server_reply(system: bool, overlay: bool, line: &str) -> Option<(i32, i32, Op
     model::reply(runtime::strip_formatting(line).trim())
 }
 
+fn elapsed_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+pub(crate) fn attack(host: &dyn ClientHost) {
+    let Some(current) = session(host) else { return };
+    if let Some(mod_api::CrosshairTarget::Block { pos, .. }) = host.crosshair_target() {
+        state(|s| s.attack(current, [pos.x, pos.y, pos.z], elapsed_ms()));
+    }
+}
+
+pub(crate) fn action_bar(host: &dyn ClientHost, line: &str) {
+    if line.len() > 256 { return }
+    let text = runtime::strip_formatting(line);
+    if model::denied_owner(&text).is_none() { return }
+    let Some(current) = session(host) else { return };
+    let Some((_, reporter)) = public_session::players(host).0.into_iter().find(|(id, _)| *id == current.account)
+    else { return };
+    state(|s| s.denial(&current, &text, reporter, elapsed_ms()));
+}
+
 pub(crate) fn received(host: &dyn ClientHost, system: bool, overlay: bool, line: &str) {
     let Some(reply) = server_reply(system, overlay, line) else {
         return;
@@ -271,6 +308,26 @@ mod tests {
             epoch: 5,
             dimension: "minecraft:overworld".into(),
         }
+    }
+
+    #[test]
+    fn overlay_denial_requires_one_recent_target_in_the_same_session() {
+        let mut s = State::default();
+        let current = scope();
+        let line = "This land is claimed by Alex.";
+        let deny = |s: &mut State, c: &Session, n| s.denial(c, line, "Steve".into(), n);
+        assert!(!deny(&mut s, &current, 1));
+        s.attack(current.clone(), [-17, 64, 48], 10);
+        assert!(!deny(&mut s, &Session { epoch: 6, ..current.clone() }, 11));
+        assert!(deny(&mut s, &current, 12));
+        assert!(!deny(&mut s, &current, 13));
+        assert_eq!(s.nearby(&current, (-2, 3), 0).len(), 1);
+        s.attack(current.clone(), [0, 64, 0], 15);
+        s.attack(current.clone(), [16, 64, 0], 16);
+        assert!(!deny(&mut s, &current, 17));
+        s.attack(current.clone(), [16, 64, 0], 5000);
+        assert!(!deny(&mut s, &current, 9001));
+        assert_eq!(s.book.records.len(), 1);
     }
 
     #[test]

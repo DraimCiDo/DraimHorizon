@@ -894,6 +894,11 @@ fn map_panel(
         pref(format!("{}: {}", l.text("Размер", "Size"), p.size), false, claim_map::Preferences { size: next_value(&[64, 80, 96, 112, 128, 160, 192], p.size), ..p }),
         pref(format!("{}: {} {}", l.text("Масштаб", "Scale"), p.zoom, l.text("бл./пкс", "blocks/px")), false, claim_map::Preferences { zoom: next_value(&[0.5, 1.0, 1.5, 2.0, 3.0, 4.0], p.zoom), ..p }),
     ]);
+    if !crate::TEST_PREVIEW {
+        let modes = [l.text("Выкл.", "Off"), l.text("Все", "All"), l.text("Враждебные", "Hostile")];
+        rows.push(pref(format!("{}: {}", l.text("Мобы", "Mobs"), modes[usize::from(p.mobs % 3)]),
+            p.mobs != 0, claim_map::Preferences { mobs: (p.mobs % 3 + 1) % 3, ..p }));
+    }
     if owner.remote.is_some() {
         rows.push((flag_label(l, l.text("3D-границы", "3D borders"), settings.enabled), settings.enabled, MapChange::Enabled(owner.clone(), settings.enabled)));
     }
@@ -1304,7 +1309,11 @@ mod tests {
                                 Action::Map(MapChange::Preference(owner, before, after)) => {
                                     assert_eq!(owner, &s.map.as_ref().unwrap().owner);
                                     assert_ne!(before, after);
-                                    assert_eq!((before.mobs, before.mob_hidden), (after.mobs, after.mob_hidden));
+                                    assert_eq!(before.mob_hidden, after.mob_hidden);
+                                    if before.mobs != after.mobs {
+                                        assert!(!crate::TEST_PREVIEW);
+                                        assert_eq!(after.mobs, (before.mobs + 1) % 3);
+                                    }
                                     controls[0] += 1;
                                 }
                                 Action::Map(MapChange::Enabled(owner, false)) => {
@@ -1322,7 +1331,7 @@ mod tests {
                         if !m.hits.iter().any(|(_, action)| matches!(action, Action::Page(1))) { break; }
                         jump += 1;
                     }
-                    assert_eq!(controls, [12, 1, 3]);
+                    assert_eq!(controls, [if crate::TEST_PREVIEW { 12 } else { 13 }, 1, 3]);
                     let map = s.map.as_mut().unwrap();
                     map.owner.remote = None;
                     map.visual = None;

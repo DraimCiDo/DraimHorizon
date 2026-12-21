@@ -26,6 +26,94 @@ const SIZE: usize = 128;
 const TEXTURE: &str = "draimhorizon:minimap";
 /// The scan's share of a client tick.
 const SCAN_BUDGET: Duration = Duration::from_micros(400);
+#[derive(Clone, Copy)]
+pub(crate) struct Dot {
+    pub point: [f64; 2],
+    pub hostile: bool,
+}
+
+struct Nearby {
+    owner: Owner,
+    dimension: String,
+    prefs: model::Preferences,
+    time: Instant,
+    dots: Vec<Dot>,
+}
+
+static NEARBY: Mutex<Option<Nearby>> = Mutex::new(None);
+
+fn mob_color(p: model::Preferences, id: &str, category: mod_api::MobCategory) -> Option<bool> {
+    use mod_api::MobCategory::*;
+    if id == "minecraft:player" || matches!(category, Misc) {
+        return None;
+    }
+    let hostile = matches!(category, Monster);
+    p.mob_visible(id, hostile).then_some(hostile)
+}
+
+pub(crate) fn nearby(host: &dyn ClientHost, dimension: &str, prefs: model::Preferences) -> Vec<Dot> {
+    use std::ops::ControlFlow;
+    if crate::TEST_PREVIEW || prefs.mobs == 0 {
+        return Vec::new();
+    }
+    let (Some(current), Some(player)) = (owner(host), host.local_player()) else { return Vec::new() };
+    if player.dimension(host).is_none_or(|d| d.to_string() != dimension) {
+        return Vec::new();
+    }
+    let (Some(level), Some([x, y, z])) = (player.level(host), player.entity().position(host)) else { return Vec::new() };
+    if ![x, y, z].into_iter().all(f64::is_finite) {
+        return Vec::new();
+    }
+    if let Some(cache) = NEARBY.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && cache.owner == current && cache.dimension == dimension && cache.prefs == prefs
+        && cache.time.elapsed() < REFRESH
+    {
+        return cache.dots.clone();
+    }
+    let mut dots = Vec::new();
+    let mut remaining = 512;
+    let result = level.visit_entities_in(host, [x-96., y-48., z-96.], [x+96., y+48., z+96.], &mut |entity| {
+        if remaining == 0 || dots.len() >= 128 { return ControlFlow::Break(()) }
+        remaining -= 1;
+        if entity.is_alive(host) == Some(true) && entity.is_invisible(host) == Some(false)
+            && let Some(category) = entity.classification(host)
+            && let Some(id) = entity.kind(host).and_then(|kind| kind.id(host))
+            && let Some(hostile) = mob_color(prefs, &id, category)
+            && let Some([mx, _, mz]) = entity.position(host)
+            && mx.is_finite() && mz.is_finite()
+        {
+            dots.push(Dot { point: [mx, mz], hostile });
+        }
+        ControlFlow::Continue(())
+    });
+    if result.is_err() { dots.clear() }
+    *NEARBY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Nearby {
+        owner: current, dimension: dimension.to_owned(), prefs, time: Instant::now(), dots: dots.clone(),
+    });
+    dots
+}
+
+pub(crate) fn paint_dot(ui: &mut Ui<'_>, [x, y]: [f32; 2], hostile: bool) {
+    ui.fill([x - 2.5, y - 2.5, 5., 5.], 0xeb101820);
+    ui.fill([x - 1.5, y - 1.5, 3., 3.], if hostile { 0xffff5864 } else { 0xff70ecad });
+}
+
+#[test]
+fn mob_modes_respect_species_filters_and_exclude_players_and_misc() {
+    use mod_api::MobCategory::*;
+    let mut p = model::Preferences::default();
+    assert_eq!(mob_color(p, "minecraft:cow", Creature), Some(false));
+    assert_eq!(mob_color(p, "minecraft:player", Creature), None);
+    assert_eq!(mob_color(p, "minecraft:item", Misc), None);
+    p.mobs = 2;
+    assert_eq!(mob_color(p, "minecraft:cow", Creature), None);
+    assert_eq!(mob_color(p, "minecraft:zombie", Monster), Some(true));
+    p.toggle_mob(model::MOB_TYPES.iter().position(|id| *id == "zombie").unwrap());
+    assert_eq!(mob_color(p, "minecraft:zombie", Monster), None);
+    p.mobs = 0;
+    assert_eq!(mob_color(p, "minecraft:creeper", Monster), None);
+}
+
 /// The image is composed again at least this often while tiles keep arriving.
 const REFRESH: Duration = Duration::from_millis(150);
 /// Preferences are read from disk again this often, so the menu's changes apply.
@@ -616,6 +704,7 @@ pub fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
     let prefs = crate::public_chat::settings(host).appearance;
     let language = crate::public_chat::state(|s| s.settings.language);
     let uuid = Some(current.account);
+    let dots = nearby(host, &dimension, p);
     let mouse = host.cursor();
     let _ = draw.draw_gui(&mut |canvas| {
         let mut recording = Canvas::new(canvas.size());
@@ -625,6 +714,7 @@ pub fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
             prefs,
         };
         let marks = Marks {
+            dots: &dots,
             marks: &marks,
             friend_color,
             dimension: &dimension,
@@ -638,6 +728,7 @@ pub fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
 
 /// The marks to draw over the image.
 struct Marks<'a> {
+    dots: &'a [Dot],
     marks: &'a [model::Mark],
     friend_color: u32,
     dimension: &'a str,
@@ -665,6 +756,10 @@ fn paint(
     let at = [x + at[0] / SIZE as f32 * w, y + at[1] / SIZE as f32 * h];
     ui.canvas
         .push_clip([x + 1.0, y + 1.0, x + w - 1.0, y + h - 1.0]);
+    for dot in marks.dots {
+        let [u, v] = view.pixel_aspect(dot.point, SIZE as f32, 1.0);
+        paint_dot(ui, [x + u / SIZE as f32 * w, y + v / SIZE as f32 * h], dot.hostile);
+    }
     if p.marks {
         paint_marks(ui, [x, y, w, h], view, shown.player, language, marks);
     }
@@ -1097,6 +1192,7 @@ mod tests {
         };
         let all = [waypoint, outside];
         let marks = Marks {
+            dots: &[],
             marks: &all,
             friend_color: 0x55bbff,
             dimension: "minecraft:overworld",

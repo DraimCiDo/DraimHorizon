@@ -116,7 +116,13 @@ impl Hooks for Mod {
     fn interaction_key_mapping_triggered(&self, host: &mut dyn ClientHost,
         event: &mut mod_api::InteractionKeyMappingTriggeredEvent) -> mod_api::Flow {
         public_inventory_sort::interaction(&*host, event.key, event.cancelled);
-        public_block_protection::interaction(&*host, event)
+        let flow = public_block_protection::interaction(&*host, event);
+        if matches!(flow, mod_api::Flow::Continue) && !event.cancelled
+            && matches!(event.key, mod_api::InteractionKey::Attack)
+        {
+            public_claim_observations::attack(&*host);
+        }
+        flow
     }
 
     fn client_pick(&self, host: &mut dyn ClientHost, event: &mut mod_api::ClientPickEvent<'_>) {
