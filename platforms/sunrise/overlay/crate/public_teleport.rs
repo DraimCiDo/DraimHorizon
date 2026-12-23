@@ -191,17 +191,25 @@ fn paint(
         let y = 8.0 + i as f32 * 54.0;
         let remain = LIFETIME_MS.saturating_sub(now.saturating_sub(r.at));
         ui.fill([x, y, w, 49.0], 0xeb182331);
-        let icon = if r.trade { Icon::Transfer } else { Icon::Pin };
+        let icon = if r.trade {
+            Icon::Transfer
+        } else if r.here {
+            Icon::Portal
+        } else {
+            Icon::Pin
+        };
         ui.icon(
             icon,
             [x + 8.0, y + 5.0, 11.0, 11.0],
             ui.prefs.accent.color(),
         );
-        let kind = match (r.trade, language) {
-            (true, Language::Russian) => "Обмен",
-            (false, Language::Russian) => "Телепорт",
-            (true, Language::English) => "Trade",
-            (false, Language::English) => "Teleport",
+        let kind = match (r.trade, r.here, language) {
+            (true, _, Language::Russian) => "Обмен",
+            (false, true, Language::Russian) => "Телепорт к игроку",
+            (false, false, Language::Russian) => "Телепорт",
+            (true, _, Language::English) => "Trade",
+            (false, true, Language::English) => "Teleport to",
+            (false, false, Language::English) => "Teleport",
         };
         let title = format!(
             "{kind} · {} · {}{}",

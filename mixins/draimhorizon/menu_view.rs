@@ -883,7 +883,12 @@ pub(super) fn render(game: &Game<'_>, batch: &mut HudBatch, screen: &NativeScree
                         x + w - 18.0 - game.native_text_width(&value),
                         y + (h - 8.0) * 0.5,
                     ],
-                    ui::preferences(game).accent.color(),
+                    // The team chat colour is shown in itself.
+                    if widget.control == Some(model::Control::ChatTeamColor) {
+                        s.model.chat_preferences.team_color
+                    } else {
+                        ui::preferences(game).accent.color()
+                    },
                     false,
                 );
                 ui::icon(

@@ -82,6 +82,8 @@ pub(super) fn draw(game: &Game<'_>, batch: &mut HudBatch) {
                 batch,
                 if r.trade {
                     ui::Icon::Transfer
+                } else if r.here {
+                    ui::Icon::Portal
                 } else {
                     ui::Icon::Pin
                 },
@@ -93,11 +95,13 @@ pub(super) fn draw(game: &Game<'_>, batch: &mut HudBatch) {
                 batch,
                 &format!(
                     "{} · {} · {}{}",
-                    match (r.trade, language) {
-                        (true, Language::Russian) => "Обмен",
-                        (false, Language::Russian) => "Телепорт",
-                        (true, Language::English) => "Trade",
-                        (false, Language::English) => "Teleport",
+                    match (r.trade, r.here, language) {
+                        (true, _, Language::Russian) => "Обмен",
+                        (false, true, Language::Russian) => "Телепорт к игроку",
+                        (false, false, Language::Russian) => "Телепорт",
+                        (true, _, Language::English) => "Trade",
+                        (false, true, Language::English) => "Teleport to",
+                        (false, false, Language::English) => "Teleport",
                     },
                     r.name,
                     remain.div_ceil(1000),

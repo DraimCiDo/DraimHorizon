@@ -264,6 +264,65 @@ pub(crate) fn auction_notice(line: &str) -> Option<AuctionNotice> {
     let (item, price) = rest.rsplit_once(" for ")?;
     (player_name(buyer) && goods(item) && sale_price(price)).then_some(AuctionNotice::Sold)
 }
+/// Splits `Name »  body`, the chat decoration of play.playhorizon.dev; a staff tag may precede the name.
+fn arrow_line(line: &str) -> Option<(Option<Staff>, &str, &str)> {
+    let (field, body) = line.trim().split_once(" » ")?;
+    let (staff, name) = match Staff::split(field) {
+        Some((staff, name)) => (Some(staff), name),
+        None => (None, field),
+    };
+    let body = body.trim_start();
+    (player_name(name) && !body.is_empty()).then_some((staff, name, body))
+}
+/// A server join, leave or death decorated like chat (`dragao9 »  left the game`). Only server
+/// lines get here, so a player typing "left the game" stays a message.
+fn arrow_event(line: &str) -> Option<Event> {
+    let (_, name, body) = arrow_line(line)?;
+    let (kind, name, body, joined) = classify(&format!("{name} {body}"));
+    matches!(kind, Kind::Presence | Kind::Death).then(|| (kind, name, undecorated(&body), joined))
+}
+/// A server line decorated like chat that holds text the client translates. Chat text is never
+/// translated by the client, so this is an event in the reader's language, not a player message.
+fn decorated_notice(line: &str, component: &Value) -> Option<Event> {
+    let (_, name, body) = arrow_line(line)?;
+    if !translated(component, 0) {
+        return None;
+    }
+    arrow_event(line).or_else(|| {
+        Some((
+            Kind::System,
+            String::new(),
+            undecorated(&format!("{name} {body}")),
+            None,
+        ))
+    })
+}
+/// Whether a server component holds text the client translates into its own language.
+fn translated(value: &Value, depth: u8) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    if let Some(parts) = value.as_array() {
+        return parts.iter().take(32).any(|v| translated(v, depth + 1));
+    }
+    value["translate"]
+        .as_str()
+        .is_some_and(|key| !key.starts_with("chat.type."))
+        || ["with", "extra"].iter().any(|key| {
+            value[*key]
+                .as_array()
+                .is_some_and(|parts| parts.iter().take(32).any(|v| translated(v, depth + 1)))
+        })
+}
+/// An event body without the chat decoration the server also puts after a killer's name.
+fn undecorated(body: &str) -> String {
+    body.replace(" »", "").trim_end().to_owned()
+}
+/// A sender field without its staff tag and chat decoration (`[Mod] MarlBerry »`).
+fn bare_name(field: &str) -> &str {
+    let field = field.trim_end().trim_end_matches('»').trim_end();
+    Staff::split(field).map_or(field, |(_, name)| name)
+}
 fn party_channel(line: &str) -> Channel {
     if line.starts_with("[Party] ") || line.starts_with("[Пати] ") {
         Channel::Party
@@ -565,11 +624,18 @@ fn whisper_event(
                 let (name, body) = rest.split_once(": ")?;
                 (Whisper::Outgoing, name.into(), body.into())
             } else {
-                let (name, body) = line.split_once(" whispers to you: ")?;
+                // Either decoration: `Name » whispers to you: hi` or `Name whispers to you »: hi`.
+                let (name, rest) = line.split_once(" whispers to you")?;
+                let body = rest.trim_start_matches([' ', '»']).strip_prefix(": ")?;
                 (Whisper::Incoming, name.into(), body.into())
             }
         }
         _ => return None,
+    };
+    let name = if name.contains('»') {
+        bare_name(&name).to_owned()
+    } else {
+        name
     };
     (whisper_name(&name) && !body.trim().is_empty()).then(|| {
         (
@@ -643,6 +709,14 @@ pub fn classify(line: &str) -> (Kind, String, String, Option<bool>) {
             "left the confines",
             "был убит",
             "была убита",
+            "был взорван",
+            "была взорвана",
+            "был обречён",
+            "была обречена",
+            "был застрелен",
+            "была застрелена",
+            "преобразовал",
+            "преобразовала",
             "утонул",
             "утонула",
             "разбился",
@@ -699,6 +773,26 @@ pub fn classify(line: &str) -> (Kind, String, String, Option<bool>) {
             );
         }
     }
+    if let Some((_, name, body)) = arrow_line(line) {
+        // Only advancements are decorated like chat; a typed "was slain by" stays a message.
+        if [
+            "has made the advancement ",
+            "has completed the challenge ",
+            "has reached the goal ",
+            "получил достижение ",
+            "получила достижение ",
+            "завершил испытание ",
+            "завершила испытание ",
+            "достиг цели ",
+            "достигла цели ",
+        ]
+        .iter()
+        .any(|s| body.starts_with(s))
+        {
+            return (Kind::System, String::new(), format!("{name} {body}"), None);
+        }
+        return (Kind::Message, name.into(), body.into(), None);
+    }
     if let Some(tail) = line.strip_prefix("* ")
         && let Some((name, body)) = tail.split_once(' ')
         && player_name(name)
@@ -736,7 +830,10 @@ fn semantic_event(value: &Value, line: &str) -> Option<(Kind, String, String, Op
             return Some((
                 Kind::Notice(Notice::Advancement),
                 String::new(),
-                line.to_owned(),
+                arrow_line(line).map_or_else(
+                    || line.to_owned(),
+                    |(_, name, body)| undecorated(&format!("{name} {body}")),
+                ),
                 None,
             ));
         }
@@ -744,7 +841,12 @@ fn semantic_event(value: &Value, line: &str) -> Option<(Kind, String, String, Op
         if key.starts_with("chat.type.") {
             return None;
         }
-        let name = component_plain(&value["with"][0]);
+        let raw = component_plain(&value["with"][0]);
+        let name = if raw.contains('»') {
+            bare_name(&raw).to_owned()
+        } else {
+            raw.clone()
+        };
         if player_name(&name) {
             if key == "multiplayer.player.joined" || key == "multiplayer.player.joined.renamed" {
                 return Some((Kind::Presence, name, "Подключился".into(), Some(true)));
@@ -753,7 +855,8 @@ fn semantic_event(value: &Value, line: &str) -> Option<(Kind, String, String, Op
                 return Some((Kind::Presence, name, "Отключился".into(), Some(false)));
             }
             if key.starts_with("death.") {
-                let body = line.strip_prefix(&name).unwrap_or(line).trim().to_owned();
+                let body = line.strip_prefix(&raw).unwrap_or(line).trim();
+                let body = undecorated(body.trim_start_matches('»').trim_start());
                 return Some((Kind::Death, name, body, None));
             }
         }
@@ -947,18 +1050,25 @@ impl Feed {
             ("[Team] ", Kind::TeamMessage, Channel::Team),
             ("[Nearby] ", Kind::Message, Channel::All),
         ] {
-            if let Some((name, body)) = line
+            if let Some((staff, name, body)) = line
                 .trim()
                 .strip_prefix(prefix)
                 .and_then(|line| line.split_once(": "))
-                .filter(|(name, body)| player_name(name) && !body.trim().is_empty())
+                .map(|(field, body)| match Staff::split(field) {
+                    Some((staff, name)) => (Some(staff), name, body),
+                    None => (None, field, body),
+                })
+                .filter(|(_, name, body)| player_name(name) && !body.trim().is_empty())
             {
                 return self.push_decoded(
                     line,
                     now,
                     preferences,
                     Some((kind, name.to_owned(), body.to_owned(), None)),
-                    Decorations::default(),
+                    Decorations {
+                        auction: None,
+                        staff,
+                    },
                     channel,
                 );
             }
@@ -975,13 +1085,17 @@ impl Feed {
             preferences,
             whisper_event(line, component, true)
                 .or_else(|| semantic_event(component, line))
+                .or_else(|| decorated_notice(line, component))
+                .or_else(|| arrow_event(line))
                 .or_else(|| {
                     Notice::from_server_line(line)
                         .map(|notice| (Kind::Notice(notice), String::new(), line.to_owned(), None))
                 }),
             Decorations {
                 auction,
-                staff: None,
+                staff: arrow_line(line)
+                    .filter(|_| auction.is_none())
+                    .and_then(|(staff, ..)| staff),
             },
             channel,
         )
@@ -1607,6 +1721,248 @@ mod tests {
         );
     }
 
+    #[test]
+    fn arrow_separated_chat_is_a_player_message() {
+        let p = Preferences {
+            repeats: RepeatMode::Off,
+            hide_global: true,
+            ..Preferences::default()
+        };
+        let mut f = Feed::default();
+        for (line, name, body) in [
+            (
+                "Kairo0_ »  yo some1 come spawn",
+                "Kairo0_",
+                "yo some1 come spawn",
+            ),
+            ("Azael_Nyaa »  :CCCCCC", "Azael_Nyaa", ":CCCCCC"),
+            (
+                "Eve »  Bob » was slain by me",
+                "Eve",
+                "Bob » was slain by me",
+            ),
+            ("[Mod] antiware »  hi", "antiware", "hi"),
+        ] {
+            f.push_with(line, 0, p);
+            let e = f.entries.back().unwrap();
+            assert_eq!(
+                (e.kind, e.name.as_str(), e.original.as_str()),
+                (Kind::Message, name, body),
+                "{line}"
+            );
+        }
+        // A typed line carries no proof of the tag: the name is bare and there is no badge.
+        assert_eq!(f.entries.back().unwrap().staff, None);
+        assert!(line_hidden_by_global_off(p, "Kairo0_ »  hello", |_| false));
+        assert!(!line_hidden_by_global_off(p, "Kairo0_ »  hello", |_| true));
+        // Advancements carry the same decoration but stay system lines; a typed death stays chat.
+        let advancement = classify("Blitztrre_ »  has made the advancement [Getting an Upgrade]");
+        assert_eq!(advancement.0, Kind::System);
+        assert_eq!(
+            advancement.2,
+            "Blitztrre_ has made the advancement [Getting an Upgrade]"
+        );
+        assert_eq!(classify("Eve »  was slain by Zombie").0, Kind::Message);
+        // From the server, decorated joins, leaves and deaths are events again.
+        for (line, kind, name) in [
+            ("dragao9 »  left the game", Kind::Presence, "dragao9"),
+            ("Yunbla »  drowned", Kind::Death, "Yunbla"),
+            (
+                "[Mod] antiware »  joined the game",
+                Kind::Presence,
+                "antiware",
+            ),
+        ] {
+            f.push_component(line, &serde_json::json!({"text": line}), 0, p);
+            let e = f.entries.back().unwrap();
+            assert_eq!((e.kind, e.name.as_str()), (kind, name), "{line}");
+        }
+        assert_eq!(f.entries.back().unwrap().staff, Some(Staff::Mod));
+        let left = serde_json::json!({"translate": "multiplayer.player.left", "with": [{"text": "Kairo0_ » "}]});
+        f.push_component("Kairo0_ »  left the game", &left, 9000, p);
+        assert_eq!(
+            (
+                f.entries.back().unwrap().kind,
+                f.entries.back().unwrap().name.as_str()
+            ),
+            (Kind::Presence, "Kairo0_")
+        );
+        // The current single-space form, with the killer's name decorated too.
+        for (line, kind, name, body) in [
+            (
+                "nevesotario » desliga o som",
+                Kind::Message,
+                "nevesotario",
+                "desliga o som",
+            ),
+            (
+                "[Admin] rdbt » ill fix chat in a min",
+                Kind::Message,
+                "rdbt",
+                "ill fix chat in a min",
+            ),
+        ] {
+            f.push_with(line, 0, p);
+            let e = f.entries.back().unwrap();
+            assert_eq!(
+                (e.kind, e.name.as_str(), e.original.as_str()),
+                (kind, name, body),
+                "{line}"
+            );
+        }
+        for (line, kind, name, body) in [
+            (
+                "ssugar_crashh » left the game",
+                Kind::Presence,
+                "ssugar_crashh",
+                "Отключился",
+            ),
+            (
+                "Glosarik » was blown up by Enfluence »",
+                Kind::Death,
+                "Glosarik",
+                "was blown up by Enfluence",
+            ),
+            (
+                "BeReZaaz » was slain by Enderman",
+                Kind::Death,
+                "BeReZaaz",
+                "was slain by Enderman",
+            ),
+        ] {
+            f.push_component(line, &serde_json::json!({"text": line}), 20_000, p);
+            let e = f.entries.back().unwrap();
+            assert_eq!(
+                (e.kind, e.name.as_str(), e.original.as_str()),
+                (kind, name, body),
+                "{line}"
+            );
+        }
+        let death = serde_json::json!({"translate": "death.attack.explosion.player", "with": [{"text": "Glosarik"}, {"text": "Enfluence »"}]});
+        f.push_component("Glosarik » was blown up by Enfluence »", &death, 30_000, p);
+        assert_eq!(
+            f.entries.back().unwrap().original,
+            "was blown up by Enfluence"
+        );
+        assert_eq!(
+            classify("KimGwangBae » has made the advancement [Take Aim]").0,
+            Kind::System
+        );
+        for (line, kind, name, body) in [
+            (
+                "You whisper to MarlBerry »: test cat meow",
+                Kind::Whisper(Whisper::Outgoing),
+                "MarlBerry",
+                "test cat meow",
+            ),
+            (
+                "MarlBerry » whispers to you: and u",
+                Kind::Whisper(Whisper::Incoming),
+                "MarlBerry",
+                "and u",
+            ),
+            (
+                "MarlBerry whispers to you »: and u",
+                Kind::Whisper(Whisper::Incoming),
+                "MarlBerry",
+                "and u",
+            ),
+            (
+                "[Admin] rdbt » whispers to you: ok",
+                Kind::Whisper(Whisper::Incoming),
+                "rdbt",
+                "ok",
+            ),
+        ] {
+            f.push_component(line, &serde_json::json!({"text": line}), 40_000, p);
+            let e = f.entries.back().unwrap();
+            assert_eq!(
+                (e.kind, e.name.as_str(), e.original.as_str()),
+                (kind, name, body),
+                "{line}"
+            );
+        }
+        assert_eq!(f.entries.back().unwrap().staff, Some(Staff::Admin));
+        assert_eq!(f.last_whisper_sender.as_deref(), Some("rdbt"));
+        let incoming = serde_json::json!({"translate": "commands.message.display.incoming", "with": [{"text": "MarlBerry »"}, {"text": "hi"}]});
+        f.push_player_component("MarlBerry » whispers to you: hi", &incoming, 50_000, p);
+        assert_eq!(f.entries.back().unwrap().name, "MarlBerry");
+        // A Russian client: the server's translatable events read in Russian, decorated like chat.
+        for (line, key, kind) in [
+            (
+                "GamerOoFZZ » получил достижение «[Каменный век]»",
+                "chat.type.advancement.task",
+                Kind::Notice(Notice::Advancement),
+            ),
+            (
+                "PoloLacoste » завершил испытание «[Вернуть отправителю]»",
+                "chat.type.advancement.challenge",
+                Kind::Notice(Notice::Advancement),
+            ),
+            (
+                "Uzab » покинул игру",
+                "multiplayer.player.left",
+                Kind::Presence,
+            ),
+            (
+                "RedressTheSunder » был обречён на падение благодаря z_tq »",
+                "death.fell.assist",
+                Kind::Death,
+            ),
+            (
+                "Deadxfaced » преобразовал кинетическую энергию во внутреннюю",
+                "death.attack.flyIntoWall",
+                Kind::Death,
+            ),
+            (
+                "benkail » разбился насмерть",
+                "death.fell.accident.generic",
+                Kind::Death,
+            ),
+        ] {
+            let name = line.split_once(" » ").unwrap().0;
+            let component = serde_json::json!({"translate": key, "with": [{"text": format!("{name} »")}, {"text": "z_tq »"}]});
+            f.push_component(line, &component, 60_000, p);
+            let e = f.entries.back().unwrap();
+            assert_eq!(e.kind, kind, "{line}");
+            assert!(!e.original.contains(" »"), "{line}: {}", e.original);
+            if !kind.is_system() {
+                assert_eq!(e.name, name, "{line}");
+            }
+        }
+        // Without a translation the same words are a player's message, also in Russian.
+        f.push_component(
+            "Kredezy » а че так",
+            &serde_json::json!({"text": "Kredezy » а че так"}),
+            70_000,
+            p,
+        );
+        assert_eq!(f.entries.back().unwrap().kind, Kind::Message);
+        let typed = "Kredezy » получил достижение «[Каменный век]»";
+        assert_eq!(classify(typed).0, Kind::System);
+        f.push_with("Eve »  left the game", 0, p);
+        assert_eq!(f.entries.back().unwrap().kind, Kind::Message);
+        assert_eq!(classify("Two Words »  hi").0, Kind::System);
+        assert_eq!(classify("Eve »  ").0, Kind::System);
+    }
+    #[test]
+    fn a_staff_tag_in_server_team_chat_becomes_a_badge() {
+        let p = Preferences::default();
+        let mut f = Feed::default();
+        let line = "[Team] [Mod] antiware: hi: there";
+        f.push_component(line, &serde_json::json!({"text": line}), 0, p);
+        let e = f.entries.back().unwrap();
+        assert_eq!(
+            (e.kind, e.name.as_str(), e.staff, e.original.as_str()),
+            (Kind::TeamMessage, "antiware", Some(Staff::Mod), "hi: there")
+        );
+        f.push_with("<Eve> [Team] [Mod] Bob: hi", 0, p);
+        let e = f.entries.back().unwrap();
+        assert_eq!(
+            (e.kind, e.name.as_str(), e.staff),
+            (Kind::Message, "Eve", None)
+        );
+    }
     #[test]
     fn team_lines_translate_as_player_text_and_keep_their_own_archive_channel() {
         let preferences = Preferences {
