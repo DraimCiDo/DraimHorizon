@@ -1,5 +1,13 @@
 # История версий
 
+## 1.15.0
+
+- Read the play.playhorizon.dev chat format (`Name »  message`) as player chat, with the head, name, translation, repeats and the "global chat off" switch. Joins, leaves, deaths, advancements and whispers that the server decorates the same way stay events and whispers. The same words typed by a player stay a message.
+- Recognize a `[Mod]` or `[Admin]` tag before the sender in server team chat and in decorated server lines, and show it as the cosmetic staff badge.
+- Add a team chat colour on Horizon (Settings → Chat → Appearance → "Team chat colour", RU: «Цвет командного чата»). It opens the colour wheel and is saved only on Done. The default is `#77D9B0`.
+- Add a switch on Horizon (Settings → Chat → Appearance) that inverts Alt in chat: messages show the original text, and holding Alt shows the translation. The default stays translation first.
+- Show an Accept/Decline card for `/tpahere` requests, titled "Teleport to" (RU: «Телепорт к игроку») with a portal icon, on Horizon and Sunrise. A newer request from the same player replaces the older card.
+
 ## 1.12.0
 
 - Integrate the updated Horizon SMP auction layout, verified native listing reviews, sale receipts with validated fee and net amounts, and cosmetic staff badges tied to server chat provenance.

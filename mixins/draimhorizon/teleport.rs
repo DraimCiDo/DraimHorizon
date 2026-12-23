@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub trade: bool,
+    pub here: bool,
     pub name: String,
     pub accept: String,
     pub deny: String,
@@ -39,7 +40,17 @@ pub fn parse(text: &str) -> Option<(String, String, String)> {
             format!("trade deny {who}"),
         ));
     }
-    let (who, tail) = text.trim().split_once(" asks to teleport to you: ")?;
+    request(&text).map(|(who, accept, deny, _)| (who, accept, deny))
+}
+fn request(text: &str) -> Option<(String, String, String, bool)> {
+    let text = text.trim();
+    let (who, tail, here) = match text.split_once(" asks to teleport to you: ") {
+        Some((who, tail)) => (who, tail, false),
+        None => {
+            let (who, tail) = text.split_once(" asks you to teleport to them: ")?;
+            (who, tail, true)
+        }
+    };
     if !name(who) {
         return None;
     }
@@ -58,6 +69,7 @@ pub fn parse(text: &str) -> Option<(String, String, String)> {
         who.into(),
         format!("{} {who}", &accept[1..]),
         format!("{} {who}", &deny[1..]),
+        here,
     ))
 }
 impl Requests {
@@ -66,11 +78,14 @@ impl Requests {
             return false;
         };
         let trade = accept.starts_with("trade ");
+        let here =
+            !trade && request(&super::claim_borders::strip_formatting(text)).is_some_and(|r| r.3);
         self.prune(now);
         if let Some(old) = self
             .entries
             .iter()
             .find(|r| r.name == name && r.trade == trade)
+            && old.here == here
             && now.saturating_sub(old.at) < 1000
         {
             return true;
@@ -82,6 +97,7 @@ impl Requests {
         self.next = self.next.wrapping_add(1).max(1);
         self.entries.push_back(Request {
             trade,
+            here,
             name,
             accept,
             deny,
@@ -143,6 +159,38 @@ mod tests {
         r.capture(text, 82000);
         assert_eq!(r.entries[0].at, 82000);
         assert!(r.choose(old, true, 82001).is_none());
+    }
+}
+
+#[cfg(test)]
+mod here_tests {
+    use super::*;
+    #[test]
+    fn tpahere_request_is_captured_as_its_own_kind_and_replaces_a_tpa_card() {
+        let text = "RedressTheSunder asks you to teleport to them: /tpaccept RedressTheSunder or /tpdeny RedressTheSunder.";
+        assert_eq!(parse(text).unwrap().1, "tpaccept RedressTheSunder");
+        for bad in [
+            "<Alex> Steve asks you to teleport to them: /tpaccept Steve or /tpdeny Steve.",
+            "Steve asks you to teleport to them: /tpaccept Other or /tpdeny Steve.",
+            "Steve asks you to teleport to them: /op Steve or /tpdeny Steve.",
+            "Asked Steve to teleport to them (60 s to answer).",
+        ] {
+            assert!(parse(bad).is_none());
+        }
+        let mut r = Requests::default();
+        assert!(r.capture(
+            "Alex asks to teleport to you: /tpaccept Alex or /tpdeny Alex.",
+            10
+        ));
+        assert!(!r.entries[0].here);
+        assert!(r.capture(
+            "Alex asks you to teleport to them: /tpaccept Alex or /tpdeny Alex.",
+            20
+        ));
+        assert_eq!(r.entries.len(), 1);
+        assert!(r.entries[0].here);
+        let id = r.entries[0].id;
+        assert_eq!(r.choose(id, true, 30).as_deref(), Some("tpaccept Alex"));
     }
 }
 

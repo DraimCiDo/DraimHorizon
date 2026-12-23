@@ -837,6 +837,12 @@ fn draw_card(
 ) {
     let [x, y, w, h] = rect;
     let presence = entry.kind == model::Kind::Presence;
+    let team_color = settings(game).preferences.team_color;
+    let ink = if entry.kind == model::Kind::TeamMessage {
+        team_color
+    } else {
+        0xe7eaf2
+    };
     let social = state(|s| {
         s.priority
             .rule(
@@ -849,6 +855,7 @@ fn draw_card(
         .auction
         .map(|n| n.color())
         .or_else(|| matches!(entry.kind, model::Kind::Whisper(_)).then_some(0xd1a7ff))
+        .or_else(|| (entry.kind == model::Kind::TeamMessage).then_some(team_color))
         .or_else(|| priority_rule(&entry.name).map(|r| r.color))
         .unwrap_or(match entry.kind {
             model::Kind::Presence if entry.joined == Some(false) => 0xe1c69e,
@@ -956,11 +963,11 @@ fn draw_card(
                     batch,
                     body,
                     [tx + game.native_text_width(&prefix), line_y],
-                    0xe7eaf2,
+                    ink,
                     alpha,
                 );
             } else {
-                text(game, batch, row, [tx, line_y], 0xe7eaf2, alpha);
+                text(game, batch, row, [tx, line_y], ink, alpha);
             }
         }
         if let Some(last) = rows.last() {
@@ -1025,6 +1032,8 @@ struct PaintContext {
     now: u64,
     focused: bool,
     translate: bool,
+    /// Cards show their extra details: in the open chat, with translation off or while Alt is held.
+    details: bool,
     line_limit: usize,
     /// Entries arrive newest first, so fading is monotonic; false for the reordered pinned rows.
     age_ordered: bool,
@@ -1166,7 +1175,7 @@ fn paint_region<'a>(
             &rows,
             alpha,
             head,
-            context.focused || !context.translate,
+            context.details,
             compact,
             p.opacity,
             metrics,
@@ -1330,7 +1339,8 @@ pub(super) fn draw(game: &mut Game<'_>, batch: &mut HudBatch) -> bool {
         focused,
         line_limit: 24,
         age_ordered: true,
-        translate: config.translate && !game.modifiers.alt_key(),
+        translate: p.shows_translation(config.translate, game.modifiers.alt_key()),
+        details: focused || !config.translate || game.modifiers.alt_key(),
     };
     let mut hits = Vec::new();
     let start = batch.vertices.len();
